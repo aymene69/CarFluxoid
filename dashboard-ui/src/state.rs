@@ -764,10 +764,6 @@ impl DashboardController {
         if p.smooth_g_lon.abs() < 0.015 { p.smooth_g_lon = 0.0; }
         if p.smooth_g_lat.abs() < 0.015 { p.smooth_g_lat = 0.0; }
 
-        let dt_step = p
-            .last_sample_at
-            .map(|t| now.saturating_duration_since(t).as_secs_f64().clamp(0.02, 2.0))
-            .unwrap_or(0.1);
         p.last_sample_at = Some(now);
         p.last_speed_kmh = spd;
 

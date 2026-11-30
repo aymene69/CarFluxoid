@@ -814,13 +814,16 @@ pub fn estimate_diesel_fuel_lph_with_source(
         return (Some((lph * 100.0).round() / 100.0), "Couple 0162");
     }
 
-    // Bosch EDC17C69 overrun / deceleration fuel cut (using auto-zeroed pedal_norm_pct or low load)
-    if spd >= 8.0 && r_val >= 1050.0 {
-        let pedal_off = pedal_norm_pct.is_some_and(|p| p <= 2.0);
-        let load_cut = load_pct.is_some_and(|l| l <= 12.0);
-        if pedal_off || load_cut {
-            return (Some(0.0), "Coupure décél.");
-        }
+    // Bosch EDC17C69 overrun / deceleration fuel cut:
+    // - Definite fuel cut when ECU load drops <= 15% while rolling in gear
+    // - Foot off pedal (<= 2%) ONLY means fuel cut if the engine is NOT pulling under Cruise Control
+    //   (under Cruise Control, pedal=0% while load > 24% and/or boost > 0.12 bar!).
+    let pedal_off = pedal_norm_pct.is_some_and(|p| p <= 2.0);
+    let load_cut = load_pct.is_some_and(|l| l <= 15.0);
+    let no_load = load_pct.map_or(true, |l| l <= 24.0);
+    let no_boost = boost_bar.map_or(true, |b| b <= 0.12);
+    if spd >= 8.0 && r_val >= 1050.0 && (load_cut || (pedal_off && no_load && no_boost)) {
+        return (Some(0.0), "Coupure décél.");
     }
 
     // Idle standstill check: real 1.6 MultiJet idle is ~0.45 L/h (never 1.7 L/h!)
@@ -834,21 +837,45 @@ pub fn estimate_diesel_fuel_lph_with_source(
 
     // Tier 4: Bosch EDC17C69 calibrated fallback matching Fiat Tipo 1.6 MultiJet 120 cluster:
     // - Accounts for EDC17 ~32% idle/cruise air-load baseline & VGT pre-spool boost
-    // - Avoids double-counting idle + BSFC (real 1.6 MultiJet cruise @ 80-90 km/h = ~4.3-4.6 L/100)
+    // - Detects Cruise Control (foot off pedal while load > 24% or boost > 0.12 bar) and estimates
+    //   demand purely from ECU load + turbo boost so cruise never drops to 0 L/100!
     if let Some(r) = rpm {
+        let cruise_active = spd >= 8.0 && pedal_off && (!no_load || !no_boost);
         let load_eff = load_pct
             .map(|l| ((l.clamp(0.0, 100.0) - 32.0) / 68.0).clamp(0.0, 1.0));
-        let pedal_eff = pedal_norm_pct.map(|p| (p.clamp(0.0, 100.0) / 100.0).powf(1.25));
+        let cruise_load_eff = load_pct
+            .map(|l| ((l.clamp(0.0, 100.0) - 24.0) / 76.0).clamp(0.0, 1.0));
+        let pedal_eff = if cruise_active {
+            None
+        } else {
+            pedal_norm_pct.map(|p| (p.clamp(0.0, 100.0) / 100.0).powf(1.25))
+        };
         let boost_eff = boost_bar.map(|b| ((b - 0.06).max(0.0) / 1.45).clamp(0.0, 1.0));
 
+        // Load + boost demand independent of foot pedal (used directly under Cruise Control,
+        // and as a floor if driver lightly rests foot on pedal while Cruise Control is pulling).
+        let lb_demand = match (cruise_load_eff, boost_eff) {
+            (Some(le), Some(be)) => Some((le * 0.55 + be * 0.45) * 0.72),
+            (Some(le), None) => Some(le * 0.62),
+            (None, Some(be)) => Some(be * 0.85),
+            (None, None) => None,
+        };
+
         let demand = match (pedal_eff, load_eff, boost_eff) {
-            (Some(pe), Some(le), Some(be)) => pe * 0.50 + le * 0.26 + be * 0.24,
-            (Some(pe), Some(le), None) => pe * 0.58 + le * 0.42,
-            (Some(pe), None, Some(be)) => pe * 0.65 + be * 0.35,
-            (None, Some(le), Some(be)) => (le * 0.48 + be * 0.52) * 0.72,
-            (None, Some(le), None) => le * 0.65,
+            (Some(pe), Some(le), Some(be)) => {
+                let blended = pe * 0.50 + le * 0.26 + be * 0.24;
+                blended.max(lb_demand.unwrap_or(0.0) * 0.88)
+            }
+            (Some(pe), Some(le), None) => {
+                let blended = pe * 0.58 + le * 0.42;
+                blended.max(lb_demand.unwrap_or(0.0) * 0.88)
+            }
+            (Some(pe), None, Some(be)) => {
+                let blended = pe * 0.65 + be * 0.35;
+                blended.max(lb_demand.unwrap_or(0.0) * 0.88)
+            }
+            (None, _, _) => lb_demand.unwrap_or(0.06),
             (Some(pe), None, None) => pe,
-            _ => 0.06,
         };
         let base_lph = 0.42 * (r / 820.0).clamp(0.75, 1.40);
         let p_kw = multijet_16_max_torque_nm(r) * demand * r / 9549.3;
@@ -858,7 +885,8 @@ pub fn estimate_diesel_fuel_lph_with_source(
             let max_air_lph = (maf / 16.0) * 3.6 / DIESEL_DENSITY_KG_L;
             lph = lph.min(max_air_lph);
         }
-        return (Some((lph.clamp(0.0, 28.0) * 100.0).round() / 100.0), "MultiJet Est");
+        let src = if cruise_active { "Régulateur" } else { "MultiJet Est" };
+        return (Some((lph.clamp(0.0, 28.0) * 100.0).round() / 100.0), src);
     }
 
     (None, "—")
@@ -4748,7 +4776,22 @@ mod tests {
         let city50 = estimate_diesel_fuel_lph_with_source(None, None, None, None, Some(22.0), Some(56.0), Some(1500.0), Some(50.0), Some(18.0), Some(0.22)).0.unwrap();
         let l100_50 = city50 / 50.0 * 100.0;
         assert!(l100_50 > 3.8 && l100_50 < 5.5, "unexpected 50 km/h city L/100: {l100_50}");
-        // Overrun fuel cut (pedal_norm <= 2%) -> 0.0 L/h!
+        // Cruise Control active (pedal = 0%, rolling, load & boost pulling!):
+        // - 90 km/h cruise -> ~4.4-4.6 L/100 (NEVER 0.0!)
+        let (cc90, src_cc90) = estimate_diesel_fuel_lph_with_source(None, None, None, None, Some(28.0), Some(62.0), Some(1700.0), Some(90.0), Some(0.0), Some(0.48));
+        assert_eq!(src_cc90, "Régulateur");
+        let l100_cc90 = cc90.unwrap() / 90.0 * 100.0;
+        assert!(l100_cc90 > 4.0 && l100_cc90 < 4.9, "unexpected 90 km/h cruise-control L/100: {l100_cc90}");
+        // - 130 km/h motorway cruise -> ~5.5-6.5 L/100
+        let (cc130, src_cc130) = estimate_diesel_fuel_lph_with_source(None, None, None, None, Some(45.0), Some(74.0), Some(2350.0), Some(130.0), Some(0.0), Some(0.85));
+        assert_eq!(src_cc130, "Régulateur");
+        let l100_cc130 = cc130.unwrap() / 130.0 * 100.0;
+        assert!(l100_cc130 > 5.4 && l100_cc130 < 6.6, "unexpected 130 km/h cruise-control L/100: {l100_cc130}");
+        // - Overrun fuel cut (pedal = 0% AND low load <= 24% AND low boost <= 0.12 bar) -> 0.0 L/h!
+        assert_eq!(
+            estimate_diesel_fuel_lph_with_source(None, None, None, None, Some(24.0), Some(18.0), Some(2000.0), Some(70.0), Some(0.0), Some(0.04)),
+            (Some(0.0), "Coupure décél.")
+        );
         assert_eq!(
             estimate_diesel_fuel_lph(None, Some(24.0), Some(2.0), Some(18.0), None, Some(2000.0), None, Some(70.0), Some(0.0)),
             Some(0.0)
