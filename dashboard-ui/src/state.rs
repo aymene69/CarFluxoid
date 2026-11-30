@@ -224,11 +224,14 @@ struct PerfTracker {
     reprise_armed: bool,
     reprise_start: Option<Instant>,
     best_80_120: Option<f64>,
-    // Turbo Cool-Down tracker (driven by boost / load / RPM — works 100% via standard OBD-II!)
+    // Turbo Cool-Down tracker (runs continuously at 4 Hz even while CarPlay/Waze is on screen!)
     turbo_heat: f64,
     cooldown_remaining_s: f64,
     cooldown_done_until: Option<Instant>,
     cooldown_flash_pending: Option<AlertFlash>,
+    last_turbo_tick: Option<Instant>,
+    standstill_since: Option<Instant>,
+    last_fallback_cooldown_at: Option<Instant>,
     // 12V Battery cranking & alternator health tracker
     batt_min_v: Option<f64>,
 }
@@ -254,6 +257,9 @@ impl Default for PerfTracker {
             cooldown_remaining_s: 0.0,
             cooldown_done_until: None,
             cooldown_flash_pending: None,
+            last_turbo_tick: None,
+            standstill_since: None,
+            last_fallback_cooldown_at: None,
             batt_min_v: None,
         }
     }
@@ -800,55 +806,10 @@ impl DashboardController {
             .map(|m| format!("Min {:.1} V", m))
             .unwrap_or_else(|| "Min —".into());
 
-        // Turbo Cool-Down thermal tracker:
-        // - Only accumulates on genuinely hard driving (>= 0.85 bar boost or >= 3000 rpm sustained)
-        // - Cools quickly during calm cruising so normal neighborhood arrival needs 0 cooldown
-        // - ONLY triggers at standstill when the handbrake / PARKED state is reported by Uconnect
-        //   (`video.sock.parked == 1`, driven by AA PARKING_BRAKE or DRIVING_STATUS==0), so red lights NEVER spam!
-        let boost_val = if connected { json_num(raw, "boost_bar").unwrap_or(0.0) } else { 0.0 };
-        let rpm_now = rpm_val.unwrap_or(0.0);
-        let parked_flag = Self::read_trimmed(&self.paths.bridge.join("video.sock.parked"));
-        let handbrake_engaged = parked_flag.as_deref() == Some("1");
-        if connected && rpm_now >= 450.0 {
-            let hard_driving = boost_val >= 0.85 || rpm_now >= 3000.0;
-            if hard_driving && spd >= 15.0 {
-                // Reaches trigger (~45%) only after ~20-30 s of real sustained boost / spirited driving
-                let gain = ((boost_val.max(0.0) * 1.8) + if rpm_now >= 3200.0 { 1.4 } else { 0.5 }) * dt_step;
-                p.turbo_heat = (p.turbo_heat + gain).min(100.0);
-                p.cooldown_remaining_s = 0.0;
-                p.cooldown_done_until = None;
-            } else if spd <= 1.5 {
-                if handbrake_engaged && p.cooldown_remaining_s > 0.0 {
-                    p.cooldown_remaining_s = (p.cooldown_remaining_s - dt_step).max(0.0);
-                    p.turbo_heat = (p.turbo_heat - dt_step * 2.5).max(0.0);
-                    if p.cooldown_remaining_s <= 0.01 {
-                        p.turbo_heat = 0.0;
-                        p.cooldown_done_until = Some(now + Duration::from_secs(6));
-                    }
-                } else if handbrake_engaged && p.turbo_heat >= 45.0 {
-                    let secs = (15.0 + (p.turbo_heat - 45.0) * 0.45).clamp(15.0, 40.0).round();
-                    p.cooldown_remaining_s = secs;
-                    p.cooldown_done_until = None;
-                    p.cooldown_flash_pending = Some(AlertFlash {
-                        active: true,
-                        severity: "warning".into(),
-                        title: "REFROIDISSEMENT TURBO".into(),
-                        subtitle: format!("Frein à main serré · Laissez tourner {:.0} s avant de couper", secs),
-                    });
-                } else {
-                    // Red light / traffic stop (no handbrake): cool passively, ZERO popup!
-                    p.cooldown_remaining_s = 0.0;
-                    p.turbo_heat = (p.turbo_heat - dt_step * 1.8).max(0.0);
-                }
-            } else {
-                // Calm cruising cools turbo steadily
-                p.turbo_heat = (p.turbo_heat - dt_step * 2.5).max(0.0);
-                p.cooldown_remaining_s = 0.0;
-            }
-        } else {
-            p.cooldown_remaining_s = 0.0;
-            p.turbo_heat = (p.turbo_heat - dt_step * 3.5).max(0.0);
-        }
+        // Update Turbo Cool-Down thermal tracker (also driven continuously from poll_alert_flash during CarPlay!)
+        drop(p);
+        self.update_turbo_cooldown(raw);
+        let mut p = self.perf.borrow_mut();
 
         let (turbo_cooldown_state, turbo_cooldown_text) = if p.cooldown_remaining_s > 0.0 {
             (
@@ -1510,6 +1471,89 @@ impl DashboardController {
         format!("WIFI:T:WPA;S:{};P:{};;", esc(&ssid), esc(&pass))
     }
 
+    /// Continuous Turbo Cool-Down thermal tracker (called at 4 Hz from poll_alert_flash even when CarPlay/Waze is active!).
+    /// Triggers immediately on Uconnect handbrake (`video.sock.parked == 1`) when `turbo_heat >= 35%`,
+    /// OR automatically after 4 s stationary in Neutral (`gear == "N"`) when `turbo_heat >= 42%` (if the head unit
+    /// doesn't forward handbrake state), with an 8-minute anti-spam guard so normal red lights never annoy the driver.
+    fn update_turbo_cooldown(&self, raw: &str) {
+        let now = Instant::now();
+        let mut p = self.perf.borrow_mut();
+        let dt_step = p
+            .last_turbo_tick
+            .map(|t| now.saturating_duration_since(t).as_secs_f64().clamp(0.0, 2.0))
+            .unwrap_or(0.0);
+        p.last_turbo_tick = Some(now);
+        if dt_step <= 0.0 {
+            return;
+        }
+
+        let connected = json_bool(raw, "connected");
+        let rpm_now = if connected { json_num(raw, "rpm").unwrap_or(0.0) } else { 0.0 };
+        let spd = if connected { json_num(raw, "speed_kmh").unwrap_or(0.0) } else { 0.0 };
+        let boost_val = if connected { json_num(raw, "boost_bar").unwrap_or(0.0) } else { 0.0 };
+        let gear_is_neutral = json_str(raw, "gear").is_none_or(|g| g == "N" || g.is_empty());
+
+        let parked_flag = Self::read_trimmed(&self.paths.bridge.join("video.sock.parked"));
+        let handbrake_engaged = parked_flag.as_deref() == Some("1");
+
+        if connected && rpm_now >= 450.0 {
+            let hard_driving = boost_val >= 0.70 || rpm_now >= 2700.0;
+            if hard_driving && spd >= 18.0 {
+                let gain = ((boost_val.max(0.0) * 2.1) + if rpm_now >= 3000.0 { 1.5 } else { 0.6 }) * dt_step;
+                p.turbo_heat = (p.turbo_heat + gain).min(100.0);
+                p.cooldown_remaining_s = 0.0;
+                p.cooldown_done_until = None;
+                p.standstill_since = None;
+            } else if spd <= 1.5 {
+                let since = *p.standstill_since.get_or_insert(now);
+                let neutral_parked = !handbrake_engaged
+                    && gear_is_neutral
+                    && since.elapsed() >= Duration::from_secs(4)
+                    && p.last_fallback_cooldown_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(480));
+                if p.cooldown_remaining_s > 0.0 {
+                    p.cooldown_remaining_s = (p.cooldown_remaining_s - dt_step).max(0.0);
+                    p.turbo_heat = (p.turbo_heat - dt_step * 2.5).max(0.0);
+                    if p.cooldown_remaining_s <= 0.01 {
+                        p.turbo_heat = 0.0;
+                        p.cooldown_done_until = Some(now + Duration::from_secs(6));
+                    }
+                } else if (handbrake_engaged && p.turbo_heat >= 35.0)
+                    || (neutral_parked && p.turbo_heat >= 42.0)
+                {
+                    let secs = (15.0 + (p.turbo_heat - 35.0) * 0.35).clamp(15.0, 35.0).round();
+                    p.cooldown_remaining_s = secs;
+                    p.cooldown_done_until = None;
+                    if !handbrake_engaged {
+                        p.last_fallback_cooldown_at = Some(now);
+                    }
+                    let reason = if handbrake_engaged {
+                        format!("Frein à main serré · Laissez tourner {:.0} s avant de couper", secs)
+                    } else {
+                        format!("Arrêt après turbo chaud · Laissez tourner {:.0} s avant de couper", secs)
+                    };
+                    p.cooldown_flash_pending = Some(AlertFlash {
+                        active: true,
+                        severity: "warning".into(),
+                        title: "REFROIDISSEMENT TURBO".into(),
+                        subtitle: reason,
+                    });
+                } else {
+                    p.turbo_heat = (p.turbo_heat - dt_step * 1.4).max(0.0);
+                }
+            } else {
+                // Calm cruising cools turbo steadily
+                p.standstill_since = None;
+                p.turbo_heat = (p.turbo_heat - dt_step * 1.8).max(0.0);
+                p.cooldown_remaining_s = 0.0;
+            }
+        } else {
+            p.standstill_since = None;
+            p.cooldown_remaining_s = 0.0;
+            p.turbo_heat = (p.turbo_heat - dt_step * 3.5).max(0.0);
+        }
+    }
+
     /// Evaluates live OBD telemetry for critical CarPlay alert flashes (4.5 s overlay)
     /// AND automatic End-of-Trip Summary cards (15 s overlay at engine shutoff).
     /// Returns `(current_flash, optional_aa_control_event: Some(9)=SHOW or Some(10)=HIDE)`.
@@ -1597,6 +1641,15 @@ impl DashboardController {
         }
         let raw_owned = std::mem::take(&mut am.last_poll_raw);
         let raw = raw_owned.as_str();
+        // Keep Turbo Cool-Down thermal tracker running continuously even when CarPlay/Waze is on screen!
+        self.update_turbo_cooldown(raw);
+        if am.active.is_none() {
+            if let Some(flash) = self.perf.borrow_mut().cooldown_flash_pending.take() {
+                am.active = Some((flash.clone(), now));
+                am.last_poll_raw = raw_owned;
+                return (flash, Some(9));
+            }
+        }
         let connected = json_bool(raw, "connected");
         let rpm = if connected { json_num(raw, "rpm").unwrap_or(0.0) } else { 0.0 };
         let spd = if connected { json_num(raw, "speed_kmh").unwrap_or(0.0) } else { 0.0 };

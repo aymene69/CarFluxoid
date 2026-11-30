@@ -795,16 +795,22 @@ pub fn estimate_diesel_fuel_lph_with_source(
     let spd = speed_kmh.unwrap_or(0.0);
 
     // Tier 3: Euro 6b Standard OBD-II Actual Engine % Torque (PID 01 62) + Reference Torque (01 63)
+    // Calibrated for Fiat 1.6 MultiJet Bosch EDC17C69 (0162 reports gross torque including ~4% internal friction).
     if let (Some(tq_pct), Some(r)) = (actual_torque_pct, rpm) {
         // Negative/zero actual torque while rolling in gear = real engine braking overrun fuel-cut!
         if tq_pct <= 0.5 && spd >= 6.0 && r >= 1000.0 {
             return (Some(0.0), "Couple 0162");
         }
+        if spd < 2.0 && pedal_norm_pct.unwrap_or(0.0) <= 2.5 {
+            let idle = (0.45 * (r / 820.0).clamp(0.8, 1.5) * 100.0).round() / 100.0;
+            return (Some(idle), "Couple 0162");
+        }
         let ref_nm = ref_torque_nm.filter(|&v| (100.0..=1000.0).contains(&v)).unwrap_or(320.0);
-        let tq_nm = (tq_pct.max(0.0) / 100.0) * ref_nm;
+        let eff_tq_pct = (tq_pct - 4.0).max(0.0);
+        let tq_nm = (eff_tq_pct / 100.0) * ref_nm;
         let p_kw = tq_nm * r / 9549.3;
-        let idle_lph = 0.44 * (r / 820.0).clamp(0.75, 1.7);
-        let lph = (idle_lph + p_kw * 0.240).clamp(0.0, 30.0);
+        let base_lph = 0.36 * (r / 820.0).clamp(0.75, 1.35);
+        let lph = (base_lph + p_kw * 0.205).clamp(0.0, 28.0);
         return (Some((lph * 100.0).round() / 100.0), "Couple 0162");
     }
 
@@ -817,35 +823,36 @@ pub fn estimate_diesel_fuel_lph_with_source(
         }
     }
 
-    // Idle standstill check: real 1.6 MultiJet idle is ~0.48 L/h (never 1.7 L/h!)
+    // Idle standstill check: real 1.6 MultiJet idle is ~0.45 L/h (never 1.7 L/h!)
     if rpm.is_some() && spd < 2.0 && pedal_norm_pct.unwrap_or(0.0) <= 2.5 {
-        let idle = (0.48 * (r_val / 820.0).clamp(0.8, 1.6) * 100.0).round() / 100.0;
+        let idle = (0.45 * (r_val / 820.0).clamp(0.8, 1.5) * 100.0).round() / 100.0;
         return (Some(idle), "MultiJet Est");
     }
 
     const DIESEL_DENSITY_KG_L: f64 = 0.835;
-    const MULTIJET_BSFC_L_PER_KWH: f64 = 0.240;
+    const MULTIJET_BSFC_L_PER_KWH: f64 = 0.210;
 
-    // Tier 4: Bosch EDC17 calibrated fallback (accounts for EDC17 ~26% idle/cruise load baseline
-    // and blends normalized accelerator pedal + turbo boost so city/highway match cluster closely).
+    // Tier 4: Bosch EDC17C69 calibrated fallback matching Fiat Tipo 1.6 MultiJet 120 cluster:
+    // - Accounts for EDC17 ~32% idle/cruise air-load baseline & VGT pre-spool boost
+    // - Avoids double-counting idle + BSFC (real 1.6 MultiJet cruise @ 80-90 km/h = ~4.3-4.6 L/100)
     if let Some(r) = rpm {
         let load_eff = load_pct
-            .map(|l| ((l.clamp(0.0, 100.0) - 26.0) / 74.0).clamp(0.0, 1.0));
-        let pedal_eff = pedal_norm_pct.map(|p| (p.clamp(0.0, 100.0) / 100.0).powf(1.15));
-        let boost_eff = boost_bar.map(|b| ((b.max(0.0)) / 1.45).clamp(0.0, 1.0));
+            .map(|l| ((l.clamp(0.0, 100.0) - 32.0) / 68.0).clamp(0.0, 1.0));
+        let pedal_eff = pedal_norm_pct.map(|p| (p.clamp(0.0, 100.0) / 100.0).powf(1.25));
+        let boost_eff = boost_bar.map(|b| ((b - 0.06).max(0.0) / 1.45).clamp(0.0, 1.0));
 
         let demand = match (pedal_eff, load_eff, boost_eff) {
-            (Some(pe), Some(le), Some(be)) => pe * 0.45 + le * 0.30 + be * 0.25,
-            (Some(pe), Some(le), None) => pe * 0.55 + le * 0.45,
+            (Some(pe), Some(le), Some(be)) => pe * 0.50 + le * 0.26 + be * 0.24,
+            (Some(pe), Some(le), None) => pe * 0.58 + le * 0.42,
             (Some(pe), None, Some(be)) => pe * 0.65 + be * 0.35,
-            (None, Some(le), Some(be)) => le * 0.55 + be * 0.45,
-            (None, Some(le), None) => le,
+            (None, Some(le), Some(be)) => (le * 0.48 + be * 0.52) * 0.72,
+            (None, Some(le), None) => le * 0.65,
             (Some(pe), None, None) => pe,
-            _ => 0.08,
+            _ => 0.06,
         };
-        let idle_lph = 0.44 * (r / 820.0).clamp(0.75, 1.8);
+        let base_lph = 0.42 * (r / 820.0).clamp(0.75, 1.40);
         let p_kw = multijet_16_max_torque_nm(r) * demand * r / 9549.3;
-        let mut lph = idle_lph + p_kw * MULTIJET_BSFC_L_PER_KWH;
+        let mut lph = base_lph + p_kw * MULTIJET_BSFC_L_PER_KWH;
         // Physical diesel smoke-limit cap from real MAF
         if let Some(maf) = maf_gps.filter(|&m| m > 1.0) {
             let max_air_lph = (maf / 16.0) * 3.6 / DIESEL_DENSITY_KG_L;
@@ -4726,18 +4733,21 @@ mod tests {
             estimate_diesel_fuel_lph_with_source(None, None, Some(-12.0), Some(320.0), None, None, Some(2000.0), Some(70.0), None, None),
             (Some(0.0), "Couple 0162")
         );
-        // - 90 km/h (1650 rpm, +24% of 320 Nm = 76.8 Nm -> 13.3 kW -> ~3.8 L/h = 4.2 L/100)
-        let (c90_tq, src_tq) = estimate_diesel_fuel_lph_with_source(None, None, Some(24.0), Some(320.0), None, None, Some(1650.0), Some(90.0), None, None);
+        // - 90 km/h (1700 rpm, +34% gross torque of 320 Nm -> ~4.0 L/h = ~4.45 L/100 matching Fiat Tipo cluster!)
+        let (c90_tq, src_tq) = estimate_diesel_fuel_lph_with_source(None, None, Some(34.0), Some(320.0), None, None, Some(1700.0), Some(90.0), None, None);
         assert_eq!(src_tq, "Couple 0162");
         let l100_tq = c90_tq.unwrap() / 90.0 * 100.0;
-        assert!(l100_tq > 3.6 && l100_tq < 4.9, "0162 90 km/h L/100: {l100_tq}");
+        assert!(l100_tq > 4.0 && l100_tq < 4.9, "0162 90 km/h L/100: {l100_tq}");
 
-        // Tier 4: Calibrated Bosch EDC17 fallback (even with high EDC17 load=55% at gentle 15% pedal!)
+        // Tier 4: Calibrated Bosch EDC17 fallback (matching 4.3-4.7 L/100 @ 90 km/h cruise!)
         let idle = estimate_diesel_fuel_lph(None, Some(11.0), Some(2.0), Some(30.0), None, Some(820.0), None, Some(0.0), Some(0.0)).unwrap();
-        assert!(idle > 0.38 && idle < 0.60, "unexpected idle diesel rate: {idle}");
-        let city50 = estimate_diesel_fuel_lph_with_source(None, None, None, None, Some(22.0), Some(55.0), Some(1500.0), Some(50.0), Some(15.0), Some(0.15)).0.unwrap();
+        assert!(idle > 0.38 && idle < 0.55, "unexpected idle diesel rate: {idle}");
+        let cruise90 = estimate_diesel_fuel_lph_with_source(None, None, None, None, Some(28.0), Some(62.0), Some(1700.0), Some(90.0), Some(25.0), Some(0.48)).0.unwrap();
+        let l100_90 = cruise90 / 90.0 * 100.0;
+        assert!(l100_90 > 4.0 && l100_90 < 4.9, "unexpected 90 km/h cruise L/100: {l100_90}");
+        let city50 = estimate_diesel_fuel_lph_with_source(None, None, None, None, Some(22.0), Some(56.0), Some(1500.0), Some(50.0), Some(18.0), Some(0.22)).0.unwrap();
         let l100_50 = city50 / 50.0 * 100.0;
-        assert!(l100_50 > 4.0 && l100_50 < 7.5, "unexpected 50 km/h city L/100: {l100_50}");
+        assert!(l100_50 > 3.8 && l100_50 < 5.5, "unexpected 50 km/h city L/100: {l100_50}");
         // Overrun fuel cut (pedal_norm <= 2%) -> 0.0 L/h!
         assert_eq!(
             estimate_diesel_fuel_lph(None, Some(24.0), Some(2.0), Some(18.0), None, Some(2000.0), None, Some(70.0), Some(0.0)),

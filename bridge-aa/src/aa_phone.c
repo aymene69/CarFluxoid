@@ -1250,6 +1250,7 @@ static void maybe_sync_clock_from_gps(uint64_t raw_ts){
   }
  }
 }
+static int pb_received_flag;
 static void parse_sensor_batch(const unsigned char *p,size_t n){
  size_t i=0,l;unsigned t;uint64_t v;const unsigned char *b;
  while(i<n){
@@ -1315,6 +1316,7 @@ static void parse_sensor_batch(const unsigned char *p,size_t n){
   }else if(t==7){
    /* ParkingBrakeData: 1=parking_brake (bool) */
    static int last_pb=-1;
+   pb_received_flag=1;
    int pb=(value(b,l,1,0)!=0)?1:0;
    if(pb!=last_pb){
     last_pb=pb;
@@ -1323,8 +1325,8 @@ static void parse_sensor_batch(const unsigned char *p,size_t n){
     if(sock&&*sock){
      char path[512];
      if(snprintf(path,sizeof path,"%s.parked",sock)<(int)sizeof path){
-      FILE *f=fopen(path,"w");
-      if(f){fprintf(f,"%d\n",pb);fclose(f);}
+      int pfd=open(path,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644);
+      if(pfd>=0){ssize_t wr=write(pfd,pb?"1\n":"0\n",2);(void)wr;close(pfd);}
      }
     }
    }
@@ -1332,20 +1334,21 @@ static void parse_sensor_batch(const unsigned char *p,size_t n){
    /* NightModeData: 1=is_night */
    update_night_mode(value(b,l,1,0)!=0);
   }else if(t==13){
-   /* DrivingStatusData: 1=status bitmask (0=UNRESTRICTED -> handbrake/parked on Uconnect VP2) */
+   /* DrivingStatusData: 1=status bitmask (0=UNRESTRICTED -> handbrake/parked on Uconnect VP2).
+    * Always write .parked from DRIVING_STATUS unless PARKING_BRAKE (t=7) has actually been received
+    * (some Uconnect units advertise bit 7 in sensor_mask but only transmit t=13!). */
    static int last_drv=-1;
    int drv=(int)value(b,l,1,0);
    if(drv!=last_drv){
     last_drv=drv;
     session_trace("AA_DRIVING_STATUS status=%d",drv);
-    /* Only write .parked from DRIVING_STATUS if dedicated PARKING_BRAKE sensor isn't advertised */
-    if(!(sensor_mask&(1u<<7))){
+    if(!pb_received_flag){
      const char *sock=getenv("AA_VIDEO_SOCKET");
      if(sock&&*sock){
       char path[512];
       if(snprintf(path,sizeof path,"%s.parked",sock)<(int)sizeof path){
-       FILE *f=fopen(path,"w");
-       if(f){fprintf(f,"%d\n",drv==0?1:0);fclose(f);}
+       int pfd=open(path,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644);
+       if(pfd>=0){ssize_t wr=write(pfd,drv==0?"1\n":"0\n",2);(void)wr;close(pfd);}
       }
      }
     }
