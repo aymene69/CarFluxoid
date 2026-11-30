@@ -550,6 +550,34 @@ impl GpsIap2Session {
             let _ = sock.set_nonblocking(true);
             let _ = sock.send_to(&pkt, format!("{}.control", self.socket));
         }
+        if let Some(dir) = std::path::Path::new(&self.socket).parent() {
+            let esc = |s: &str| {
+                let mut out = String::with_capacity(s.len());
+                for c in s.chars() {
+                    match c {
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        '\n' | '\r' | '\t' => out.push(' '),
+                        c if c.is_control() => {}
+                        c => out.push(c),
+                    }
+                }
+                out
+            };
+            let json = format!(
+                "{{\"state\":{state},\"playing\":{},\"title\":\"{}\",\"artist\":\"{}\",\"album\":\"{}\",\"app\":\"{}\"}}",
+                state == 2,
+                esc(truncate_utf8(title, 96)),
+                esc(truncate_utf8(artist, 96)),
+                esc(truncate_utf8(album, 96)),
+                esc(truncate_utf8(app, 48))
+            );
+            let tmp = dir.join("media.json.tmp");
+            let dst = dir.join("media.json");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &dst);
+            }
+        }
         let logged_key = (state, app.to_string(), title.to_string(), artist.to_string());
         if logged_key != self.last_logged_meta {
             self.last_logged_meta = logged_key;

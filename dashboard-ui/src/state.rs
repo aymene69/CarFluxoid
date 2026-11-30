@@ -107,8 +107,51 @@ pub struct PerfHud {
     pub egr_pct: String,
     pub lambda_val: String,
     pub oil_temp: String,
+    pub intake_temp: String,
     pub dtc_count: i32,
     pub dtc_list: String,
+    // Turbo Cool-Down timer, 12V Battery Cranking Health & Persistent Records
+    pub turbo_cooldown_state: String, // "" | "hot" | "cool"
+    pub turbo_cooldown_text: String,
+    pub turbo_heat_ratio: f32,
+    pub batt_health_state: String,    // "" | "good" | "warn" | "bad"
+    pub batt_health_label: String,
+    pub batt_crank_min: String,
+    pub records_saved: bool,
+    // F1 12-LED Shift Light + Cold Engine Guard + Live Trip Cost
+    pub shift_led_level: i32,         // 0..=12 LEDs lit
+    pub cold_engine: bool,            // true when coolant < 75 °C
+    pub trip_cost_eur: String,        // e.g. "1,42 €"
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StationHud {
+    pub available: bool,
+    pub name: String,
+    pub price: String,
+    pub dist: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InfotainmentHud {
+    pub cockpit_theme: String,        // "corsa" | "quadrifoglio" | "minimal"
+    pub media_title: String,
+    pub media_artist: String,
+    pub media_app: String,
+    pub media_playing: bool,
+    pub media_active: bool,
+    pub weather_temp: String,         // e.g. "14 °C"
+    pub weather_icon: String,         // e.g. "☀️" | "⛅" | "🌧️"
+    pub weather_detail: String,       // e.g. "Pluie 10 % · Lyon"
+    pub weather_available: bool,
+    pub fuel_price_label: String,     // e.g. "1,69 €/L"
+    pub home_action_visible: bool,    // true when Portail/Garage webhook is configured & in range
+    pub home_action_label: String,    // e.g. "Portail"
+    pub phone_app_connected: bool,    // false -> remind user to open CarFluxoid on iPhone
+    pub valet_active: bool,           // Mode Garagiste / Prêt actif sur le Pi
+    pub stations: [StationHud; 3],    // Top 3 cheapest nearby Gazole stations synced from iPhone
 }
 
 #[derive(Clone, Debug, Default)]
@@ -119,9 +162,24 @@ pub struct AlertFlash {
     pub subtitle: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct TripSummaryCard {
+    pub active: bool,
+    pub distance: String,     // e.g. "18,4 km"
+    pub duration: String,     // e.g. "19 min"
+    pub avg_l100: String,     // e.g. "5,2 L/100"
+    pub cost_eur: String,     // e.g. "1,62 €"
+    pub eco_score: i32,       // 0..=100
+    pub g_peak: String,       // e.g. "0,36 G"
+    pub vmax: String,         // e.g. "118 km/h"
+    pub status_ok: bool,      // true => emerald "Turbo & FAP OK", false => amber warning
+    pub status_label: String, // e.g. "Turbo & FAP OK"
+}
+
 #[derive(Debug, Default)]
 struct AlertMonitor {
     active: Option<(AlertFlash, Instant)>,
+    active_summary: Option<(TripSummaryCard, Instant)>,
     was_dpf_regen: bool,
     warm_armed: bool,
     warm_announced: bool,
@@ -131,6 +189,23 @@ struct AlertMonitor {
     known_dtcs: BTreeSet<String>,
     dtc_ready: bool,
     clock_cache: Option<(String, Instant)>,
+    // Automatic End-of-Trip Summary tracker (with Start&Stop guard)
+    was_engine_running: bool,
+    engine_off_since: Option<Instant>,
+    had_active_trip: bool,
+    trip_summary_shown_for_run: bool,
+    snap_dist_km: f64,
+    snap_dur_s: f64,
+    snap_avg_l100: f64,
+    snap_fuel_l: f64,
+    snap_eco_score: i32,
+    snap_vmax_kmh: f64,
+    snap_g_peak: f64,
+    snap_dpf_regen: bool,
+    snap_turbo_hot: bool,
+    // mtime-keyed cache for obd.json inside poll_alert_flash (avoids redundant disk reads)
+    last_poll_mtime: Option<std::time::SystemTime>,
+    last_poll_raw: String,
 }
 
 #[derive(Debug)]
@@ -149,6 +224,13 @@ struct PerfTracker {
     reprise_armed: bool,
     reprise_start: Option<Instant>,
     best_80_120: Option<f64>,
+    // Turbo Cool-Down tracker (driven by boost / load / RPM — works 100% via standard OBD-II!)
+    turbo_heat: f64,
+    cooldown_remaining_s: f64,
+    cooldown_done_until: Option<Instant>,
+    cooldown_flash_pending: Option<AlertFlash>,
+    // 12V Battery cranking & alternator health tracker
+    batt_min_v: Option<f64>,
 }
 
 impl Default for PerfTracker {
@@ -168,6 +250,11 @@ impl Default for PerfTracker {
             reprise_armed: true,
             reprise_start: None,
             best_80_120: None,
+            turbo_heat: 0.0,
+            cooldown_remaining_s: 0.0,
+            cooldown_done_until: None,
+            cooldown_flash_pending: None,
+            batt_min_v: None,
         }
     }
 }
@@ -184,10 +271,31 @@ fn format_thousands(n: i64) -> String {
     out
 }
 
+/// Zero-allocation lookup of `"key":` value slice inside a JSON string.
+fn find_json_val<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = text.as_bytes();
+    let klen = key.len();
+    for (idx, _) in text.match_indices(key) {
+        if idx == 0 || bytes[idx - 1] != b'"' {
+            continue;
+        }
+        let after = idx + klen;
+        if after + 1 >= bytes.len() || bytes[after] != b'"' {
+            continue;
+        }
+        let mut p = after + 1;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p < bytes.len() && bytes[p] == b':' {
+            return Some(text[p + 1..].trim_start());
+        }
+    }
+    None
+}
+
 fn json_num(text: &str, key: &str) -> Option<f64> {
-    let needle = format!("\"{key}\":");
-    let start = text.find(&needle)? + needle.len();
-    let rest = text[start..].trim_start();
+    let rest = find_json_val(text, key)?;
     if rest.starts_with("null") {
         return None;
     }
@@ -198,20 +306,13 @@ fn json_num(text: &str, key: &str) -> Option<f64> {
 }
 
 fn json_str<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\":");
-    let start = text.find(&needle)? + needle.len();
-    let rest = text[start..].trim_start();
-    let rest = rest.strip_prefix('"')?;
+    let rest = find_json_val(text, key)?.strip_prefix('"')?;
     let end = rest.find('"')?;
     Some(&rest[..end])
 }
 
 fn json_bool(text: &str, key: &str) -> bool {
-    let needle = format!("\"{key}\":");
-    let Some(pos) = text.find(&needle) else {
-        return false;
-    };
-    text[pos + needle.len()..].trim_start().starts_with("true")
+    find_json_val(text, key).is_some_and(|rest| rest.starts_with("true"))
 }
 
 fn extract_trip_num(text: &str, key: &str) -> Option<f64> {
@@ -295,6 +396,7 @@ pub struct DashboardController {
     control_sock: Option<UnixDatagram>,
     perf: RefCell<PerfTracker>,
     alerts: RefCell<AlertMonitor>,
+    options_cache: RefCell<(Option<std::time::SystemTime>, BTreeMap<String, String>)>,
     pub dry_run: bool,
 }
 
@@ -305,6 +407,8 @@ impl DashboardController {
         } else {
             UnixDatagram::unbound().ok()
         };
+        let mut perf = PerfTracker::default();
+        Self::load_perf_records(&paths.settings, &mut perf);
         Self {
             paths,
             active_page: "home".into(),
@@ -321,14 +425,49 @@ impl DashboardController {
             auto_started_key: None,
             auto_start_pending: None,
             control_sock,
-            perf: RefCell::new(PerfTracker::default()),
+            perf: RefCell::new(perf),
             alerts: RefCell::new(AlertMonitor::default()),
+            options_cache: RefCell::new((None, BTreeMap::new())),
             dry_run,
         }
     }
 
+    fn load_perf_records(settings_dir: &Path, perf: &mut PerfTracker) {
+        let Ok(text) = fs::read_to_string(settings_dir.join("perf-records.txt")) else {
+            return;
+        };
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let Ok(val) = v.trim().parse::<f64>() else { continue };
+                match k.trim() {
+                    "best_0_50" if (1.0..=30.0).contains(&val) => perf.best_0_50 = Some(val),
+                    "best_0_100" if (2.5..=40.0).contains(&val) => perf.best_0_100 = Some(val),
+                    "best_80_120" if (1.5..=40.0).contains(&val) => perf.best_80_120 = Some(val),
+                    "vmax_kmh" if (1.0..=350.0).contains(&val) => perf.vmax_kmh = val,
+                    "g_peak" if (0.01..=3.0).contains(&val) => perf.g_peak = val,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn save_perf_records(&self, perf: &PerfTracker) {
+        let mut lines = Vec::new();
+        if let Some(v) = perf.best_0_50 { lines.push(format!("best_0_50={v:.2}")); }
+        if let Some(v) = perf.best_0_100 { lines.push(format!("best_0_100={v:.2}")); }
+        if let Some(v) = perf.best_80_120 { lines.push(format!("best_80_120={v:.2}")); }
+        if perf.vmax_kmh >= 1.0 { lines.push(format!("vmax_kmh={:.1}", perf.vmax_kmh)); }
+        if perf.g_peak >= 0.05 { lines.push(format!("g_peak={:.3}", perf.g_peak)); }
+        let body = format!("{}\n", lines.join("\n"));
+        let _ = atomic_write(&self.paths.settings.join("perf-records.txt"), body.as_bytes(), false);
+    }
+
     pub fn reset_perf(&self) {
-        *self.perf.borrow_mut() = PerfTracker::default();
+        let mut p = self.perf.borrow_mut();
+        let batt_min = p.batt_min_v;
+        *p = PerfTracker::default();
+        p.batt_min_v = batt_min;
+        let _ = fs::remove_file(self.paths.settings.join("perf-records.txt"));
     }
 
     pub fn fuel_type(&self) -> String {
@@ -434,8 +573,17 @@ impl DashboardController {
         (0.0, 0.0)
     }
 
+    pub fn read_obd_raw(&self) -> String {
+        Self::read_trimmed(&self.paths.bridge.join("obd.json")).unwrap_or_default()
+    }
+
     pub fn obd_hud(&self) -> ObdHud {
-        let Some(raw) = Self::read_trimmed(&self.paths.bridge.join("obd.json")) else {
+        let raw = self.read_obd_raw();
+        self.obd_hud_from(&raw)
+    }
+
+    pub fn obd_hud_from(&self, raw: &str) -> ObdHud {
+        if raw.is_empty() {
             return ObdHud {
                 connected: false,
                 dpf_regen: false,
@@ -456,7 +604,7 @@ impl DashboardController {
                 rail_egr: "—".into(),
                 dtc_summary: "Aucun défaut".into(),
             };
-        };
+        }
         let connected = json_bool(&raw, "connected");
         let dpf_regen = json_bool(&raw, "dpf_regen_active");
         let state = json_str(&raw, "state").unwrap_or("disconnected");
@@ -561,8 +709,13 @@ impl DashboardController {
     }
 
     pub fn perf_hud(&self) -> PerfHud {
-        let raw = Self::read_trimmed(&self.paths.bridge.join("obd.json")).unwrap_or_default();
-        let connected = json_bool(&raw, "connected");
+        let raw = self.read_obd_raw();
+        let fuel_price = self.fuel_price_eur();
+        self.perf_hud_from(&raw, fuel_price)
+    }
+
+    pub fn perf_hud_from(&self, raw: &str, fuel_price: f64) -> PerfHud {
+        let connected = json_bool(raw, "connected");
         let rpm_val = if connected { json_num(&raw, "rpm") } else { None };
         let speed_val = if connected { json_num(&raw, "speed_kmh") } else { None };
         let hp_val = if connected { json_num(&raw, "power_hp") } else { None };
@@ -605,16 +758,114 @@ impl DashboardController {
         if p.smooth_g_lon.abs() < 0.015 { p.smooth_g_lon = 0.0; }
         if p.smooth_g_lat.abs() < 0.015 { p.smooth_g_lat = 0.0; }
 
+        let dt_step = p
+            .last_sample_at
+            .map(|t| now.saturating_duration_since(t).as_secs_f64().clamp(0.02, 2.0))
+            .unwrap_or(0.1);
         p.last_sample_at = Some(now);
         p.last_speed_kmh = spd;
 
+        let mut records_dirty = false;
         let g_total = (p.smooth_g_lon * p.smooth_g_lon + p.smooth_g_lat * p.smooth_g_lat).sqrt();
-        if g_total > p.g_peak {
+        if g_total > p.g_peak + 0.02 {
             p.g_peak = g_total;
+            records_dirty = true;
         }
-        if spd > p.vmax_kmh {
+        if spd > p.vmax_kmh + 0.5 {
             p.vmax_kmh = spd;
+            records_dirty = true;
         }
+
+        // 12V Battery cranking dip & alternator health monitor
+        let batt_val = if connected { json_num(&raw, "battery_v") } else { None };
+        if let Some(v) = batt_val {
+            if (6.5..=16.5).contains(&v) {
+                if p.batt_min_v.is_none_or(|m| v < m) {
+                    p.batt_min_v = Some(v);
+                }
+            }
+        }
+        let (batt_health_state, batt_health_label) = match (batt_val, rpm_val.unwrap_or(0.0) >= 450.0, p.batt_min_v) {
+            (Some(v), true, _) if v > 15.0 => ("bad".into(), format!("{v:.1} V · Surtension")),
+            (Some(v), true, _) if v < 13.2 => ("warn".into(), format!("{v:.1} V · Alternateur faible")),
+            (Some(v), _, Some(min_v)) if min_v < 9.5 => ("bad".into(), format!("{v:.1} V · Batt fatiguée")),
+            (Some(v), _, Some(min_v)) if min_v < 10.3 => ("warn".into(), format!("{v:.1} V · Batt moyenne")),
+            (Some(v), true, _) => ("good".into(), format!("{v:.1} V · Saine")),
+            (Some(v), false, _) if v < 11.9 => ("bad".into(), format!("{v:.1} V · Batt déchargée")),
+            (Some(v), false, _) => ("good".into(), format!("{v:.1} V · Repos OK")),
+            _ => (String::new(), "—".into()),
+        };
+        let batt_crank_min = p
+            .batt_min_v
+            .map(|m| format!("Min {:.1} V", m))
+            .unwrap_or_else(|| "Min —".into());
+
+        // Turbo Cool-Down thermal tracker:
+        // - Only accumulates on genuinely hard driving (>= 0.85 bar boost or >= 3000 rpm sustained)
+        // - Cools quickly during calm cruising so normal neighborhood arrival needs 0 cooldown
+        // - ONLY triggers at standstill when the handbrake / PARKED state is reported by Uconnect
+        //   (`video.sock.parked == 1`, driven by AA PARKING_BRAKE or DRIVING_STATUS==0), so red lights NEVER spam!
+        let boost_val = if connected { json_num(raw, "boost_bar").unwrap_or(0.0) } else { 0.0 };
+        let rpm_now = rpm_val.unwrap_or(0.0);
+        let parked_flag = Self::read_trimmed(&self.paths.bridge.join("video.sock.parked"));
+        let handbrake_engaged = parked_flag.as_deref() == Some("1");
+        if connected && rpm_now >= 450.0 {
+            let hard_driving = boost_val >= 0.85 || rpm_now >= 3000.0;
+            if hard_driving && spd >= 15.0 {
+                // Reaches trigger (~45%) only after ~20-30 s of real sustained boost / spirited driving
+                let gain = ((boost_val.max(0.0) * 1.8) + if rpm_now >= 3200.0 { 1.4 } else { 0.5 }) * dt_step;
+                p.turbo_heat = (p.turbo_heat + gain).min(100.0);
+                p.cooldown_remaining_s = 0.0;
+                p.cooldown_done_until = None;
+            } else if spd <= 1.5 {
+                if handbrake_engaged && p.cooldown_remaining_s > 0.0 {
+                    p.cooldown_remaining_s = (p.cooldown_remaining_s - dt_step).max(0.0);
+                    p.turbo_heat = (p.turbo_heat - dt_step * 2.5).max(0.0);
+                    if p.cooldown_remaining_s <= 0.01 {
+                        p.turbo_heat = 0.0;
+                        p.cooldown_done_until = Some(now + Duration::from_secs(6));
+                    }
+                } else if handbrake_engaged && p.turbo_heat >= 45.0 {
+                    let secs = (15.0 + (p.turbo_heat - 45.0) * 0.45).clamp(15.0, 40.0).round();
+                    p.cooldown_remaining_s = secs;
+                    p.cooldown_done_until = None;
+                    p.cooldown_flash_pending = Some(AlertFlash {
+                        active: true,
+                        severity: "warning".into(),
+                        title: "REFROIDISSEMENT TURBO".into(),
+                        subtitle: format!("Frein à main serré · Laissez tourner {:.0} s avant de couper", secs),
+                    });
+                } else {
+                    // Red light / traffic stop (no handbrake): cool passively, ZERO popup!
+                    p.cooldown_remaining_s = 0.0;
+                    p.turbo_heat = (p.turbo_heat - dt_step * 1.8).max(0.0);
+                }
+            } else {
+                // Calm cruising cools turbo steadily
+                p.turbo_heat = (p.turbo_heat - dt_step * 2.5).max(0.0);
+                p.cooldown_remaining_s = 0.0;
+            }
+        } else {
+            p.cooldown_remaining_s = 0.0;
+            p.turbo_heat = (p.turbo_heat - dt_step * 3.5).max(0.0);
+        }
+
+        let (turbo_cooldown_state, turbo_cooldown_text) = if p.cooldown_remaining_s > 0.0 {
+            (
+                "hot".into(),
+                format!(
+                    "REFROIDISSEMENT TURBO · Patientez {:.0} s avant de couper",
+                    p.cooldown_remaining_s.ceil()
+                ),
+            )
+        } else if p.cooldown_done_until.is_some_and(|until| now < until) {
+            (
+                "cool".into(),
+                "TURBO REFROIDI · Vous pouvez couper le moteur".into(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
 
         // Launch timers: 0-50 & 0-100 km/h
         if spd <= 1.5 {
@@ -634,11 +885,13 @@ impl DashboardController {
                     p.run_0_50_done = true;
                     if el >= 1.2 && p.best_0_50.is_none_or(|b| el < b) {
                         p.best_0_50 = Some(el);
+                        records_dirty = true;
                     }
                 }
                 if spd >= 100.0 {
                     if el >= 3.5 && p.best_0_100.is_none_or(|b| el < b) {
                         p.best_0_100 = Some(el);
+                        records_dirty = true;
                     }
                     p.launch_start = None;
                     p.launch_armed = false;
@@ -660,11 +913,20 @@ impl DashboardController {
             } else if spd >= 120.0 {
                 if el >= 2.0 && p.best_80_120.is_none_or(|b| el < b) {
                     p.best_80_120 = Some(el);
+                    records_dirty = true;
                 }
                 p.reprise_start = None;
                 p.reprise_armed = false;
             }
         }
+
+        if records_dirty {
+            self.save_perf_records(&p);
+        }
+        let records_saved = p.best_0_50.is_some()
+            || p.best_0_100.is_some()
+            || p.best_80_120.is_some()
+            || p.vmax_kmh >= 5.0;
 
         let launch_el = p.launch_start.map(|t0| now.saturating_duration_since(t0).as_secs_f64());
         let reprise_el = p.reprise_start.map(|t0| now.saturating_duration_since(t0).as_secs_f64());
@@ -719,6 +981,40 @@ impl DashboardController {
             pedal_val,
             coolant_val,
         );
+        let cold_engine = coolant_val.is_some_and(|c| c < 75.0);
+        let shift_led_level: i32 = match rpm_val {
+            Some(r) if cold_engine => {
+                // Cold-engine protection scale: LEDs light gently from 1300 to 2500 rpm (turbo guard @ 2200)
+                if r <= 1300.0 {
+                    0
+                } else {
+                    (((r - 1300.0) / 1200.0) * 12.0).round().clamp(1.0, 12.0) as i32
+                }
+            }
+            Some(r) => {
+                // Warm F1 Shift Light scale: 1.6 MultiJet Diesel 2000..4200 rpm (or Petrol 3200..6500)
+                let (lo, hi) = if ft == "petrol" {
+                    (3200.0, 6500.0)
+                } else {
+                    (2000.0, 4200.0)
+                };
+                if r <= lo {
+                    0
+                } else {
+                    (((r - lo) / (hi - lo)) * 12.0).round().clamp(1.0, 12.0) as i32
+                }
+            }
+            None => 0,
+        };
+        let trip_cost_eur = extract_trip_num(raw, "fuel_used_l")
+            .filter(|&l| l >= 0.01)
+            .or_else(|| {
+                let d = extract_trip_num(raw, "distance_km")?;
+                let avg = extract_trip_num(raw, "avg_l_per_100km").unwrap_or(5.4);
+                if d >= 0.1 { Some(d * avg / 100.0) } else { None }
+            })
+            .map(|l| format!("{:.2} €", l * fuel_price).replace('.', ","))
+            .unwrap_or_else(|| "0,00 €".into());
 
         PerfHud {
             fuel_type: ft,
@@ -846,9 +1142,19 @@ impl DashboardController {
             } else {
                 "—".into()
             },
-            dtc_count: extract_dtc_codes(&raw).len() as i32,
+            intake_temp: if connected {
+                json_num(&raw, "intake_c")
+                    .map(|v| format!("{:.0} °C", v))
+                    .unwrap_or_else(|| "—".into())
+            } else {
+                "—".into()
+            },
+            dtc_count: {
+                let n = extract_dtc_codes(raw).len();
+                n as i32
+            },
             dtc_list: {
-                let codes = extract_dtc_codes(&raw);
+                let codes = extract_dtc_codes(raw);
                 if codes.is_empty() {
                     "Aucun code défaut enregistré · Moteur sain".into()
                 } else {
@@ -860,6 +1166,304 @@ impl DashboardController {
                         .join("\n")
                 }
             },
+            turbo_cooldown_state,
+            turbo_cooldown_text,
+            turbo_heat_ratio: (p.turbo_heat as f32 / 100.0).clamp(0.0, 1.0),
+            batt_health_state,
+            batt_health_label,
+            batt_crank_min,
+            records_saved,
+            shift_led_level,
+            cold_engine,
+            trip_cost_eur,
+        }
+    }
+
+    pub fn cockpit_theme(&self) -> String {
+        match Self::read_trimmed(&self.paths.settings.join("cockpit-theme.txt")).as_deref() {
+            Some("quadrifoglio") => "quadrifoglio".into(),
+            Some("minimal") => "minimal".into(),
+            _ => "corsa".into(),
+        }
+    }
+
+    pub fn set_cockpit_theme(&mut self, theme: &str) {
+        let norm = match theme {
+            "quadrifoglio" => "quadrifoglio",
+            "minimal" => "minimal",
+            _ => "corsa",
+        };
+        let _ = atomic_write(&self.paths.settings.join("cockpit-theme.txt"), format!("{norm}\n").as_bytes(), true);
+        self.notice = match norm {
+            "quadrifoglio" => "Ambiance Alfa Quadrifoglio activée.".into(),
+            "minimal" => "Mode Autoroute Nuit (Minimaliste) activé.".into(),
+            _ => "Ambiance Corsa / Abarth activée.".into(),
+        };
+    }
+
+    pub fn cycle_cockpit_theme(&mut self) {
+        let next = match self.cockpit_theme().as_str() {
+            "corsa" => "quadrifoglio",
+            "quadrifoglio" => "minimal",
+            _ => "corsa",
+        };
+        self.set_cockpit_theme(next);
+    }
+
+    pub fn fuel_price_eur(&self) -> f64 {
+        let raw = Self::read_trimmed(&self.paths.bridge.join("infotainment.json"))
+            .or_else(|| Self::read_trimmed(&self.paths.settings.join("infotainment.json")))
+            .unwrap_or_default();
+        json_num(&raw, "fuel_price_eur")
+            .filter(|&p| (0.8..=4.0).contains(&p))
+            .unwrap_or(1.69)
+    }
+
+    pub fn infotainment_hud(&self) -> InfotainmentHud {
+        let theme = self.cockpit_theme();
+        let media_raw = Self::read_trimmed(&self.paths.bridge.join("media.json")).unwrap_or_default();
+        let (media_title, media_artist, media_app, media_playing, media_active) = if !media_raw.is_empty() {
+            let title = json_str(&media_raw, "title").unwrap_or("").trim().to_string();
+            let artist = json_str(&media_raw, "artist").unwrap_or("").trim().to_string();
+            let app = json_str(&media_raw, "app").unwrap_or("CarPlay").trim().to_string();
+            let playing = json_bool(&media_raw, "playing") || json_num(&media_raw, "state") == Some(2.0);
+            let active = !title.is_empty();
+            (
+                if active { title } else { "Aucune lecture".into() },
+                if !artist.is_empty() { artist } else { "Connectez votre iPhone".into() },
+                if app.is_empty() { "CarPlay".into() } else { app },
+                playing,
+                active,
+            )
+        } else if self.dry_run {
+            (
+                "Midnight City".into(),
+                "M83 · Hurry Up, We're Dreaming".into(),
+                "Spotify".into(),
+                true,
+                true,
+            )
+        } else {
+            (
+                "En attente de lecture".into(),
+                "Lancez Spotify ou Apple Music".into(),
+                "CarPlay".into(),
+                false,
+                false,
+            )
+        };
+
+        let info_raw = Self::read_trimmed(&self.paths.bridge.join("infotainment.json"))
+            .or_else(|| Self::read_trimmed(&self.paths.settings.join("infotainment.json")))
+            .unwrap_or_default();
+        let price = json_num(&info_raw, "fuel_price_eur")
+            .filter(|&p| (0.8..=4.0).contains(&p))
+            .unwrap_or(1.69);
+        let fuel_price_label = format!("{:.2} €/L", price).replace('.', ",");
+
+        let (weather_temp, weather_icon, weather_detail, weather_available) = if let Some(temp) = json_num(&info_raw, "weather_temp_c") {
+            let icon = json_str(&info_raw, "weather_icon").unwrap_or("⛅").to_string();
+            let desc = json_str(&info_raw, "weather_desc").unwrap_or("").trim().to_string();
+            let rain = json_num(&info_raw, "rain_prob_pct").map(|r| r.round() as i32);
+            let city = json_str(&info_raw, "city").unwrap_or("").trim().to_string();
+            let detail = match (rain, city.is_empty(), desc.is_empty()) {
+                (Some(r), false, _) => format!("Pluie {r} % · {city}"),
+                (Some(r), true, false) => format!("{desc} · Pluie {r} %"),
+                (Some(r), true, true) => format!("Risque pluie {r} %"),
+                (None, false, false) => format!("{desc} · {city}"),
+                (None, true, false) => desc,
+                _ => "Météo locale".into(),
+            };
+            (format!("{:.0} °C", temp.round()), icon, detail, true)
+        } else if self.dry_run {
+            ("14 °C".into(), "⛅".into(), "Pluie 15 % · Lyon".into(), true)
+        } else {
+            ("— °C".into(), "☁️".into(), "Synchro météo iPhone".into(), false)
+        };
+
+        let home_enabled = json_bool(&info_raw, "home_action_enabled");
+        let home_geo_only = json_bool(&info_raw, "home_geofence_only");
+        let home_near = json_bool(&info_raw, "home_near");
+        let home_action_visible = if home_enabled {
+            !home_geo_only || home_near
+        } else {
+            self.dry_run
+        };
+        let home_action_label = json_str(&info_raw, "home_action_label")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Portail")
+            .to_string();
+        // Phone app heartbeat: present in /run/carfluxoid/infotainment.json (tmpfs, reset on Pi boot)
+        // once the iPhone app opens and posts /api/infotainment during this drive.
+        let bridge_info_present = self.paths.bridge.join("infotainment.json").is_file();
+        let phone_ts = json_num(&info_raw, "phone_app_online_ts");
+        let phone_app_connected = if self.dry_run && phone_ts.is_none() {
+            true
+        } else {
+            bridge_info_present && phone_ts.is_some_and(|t| t > 1_700_000_000.0)
+        };
+
+        let valet_active = Self::read_trimmed(&self.paths.bridge.join("valet-active.txt"))
+            .map(|s| s == "1" || s == "true")
+            .unwrap_or(false);
+
+        let parse_station = |idx: usize| -> StationHud {
+            let k_name = format!("st{idx}_name");
+            let k_price = format!("st{idx}_price");
+            let k_dist = format!("st{idx}_dist");
+            let k_lat = format!("st{idx}_lat");
+            let k_lon = format!("st{idx}_lon");
+            if let (Some(name), Some(price)) = (json_str(&info_raw, &k_name), json_num(&info_raw, &k_price)) {
+                let dist = json_num(&info_raw, &k_dist).unwrap_or(0.0);
+                StationHud {
+                    available: !name.trim().is_empty() && price > 0.5,
+                    name: name.trim().to_string(),
+                    price: format!("{:.3} €/L", price).replace('.', ","),
+                    dist: format!("{:.1} km", dist).replace('.', ","),
+                    lat: json_num(&info_raw, &k_lat).unwrap_or(0.0),
+                    lon: json_num(&info_raw, &k_lon).unwrap_or(0.0),
+                }
+            } else {
+                StationHud::default()
+            }
+        };
+        let mut stations = [parse_station(0), parse_station(1), parse_station(2)];
+        if self.dry_run && !stations[0].available {
+            stations = [
+                StationHud { available: true, name: "TotalEnergies Access · Lyon 7e".into(), price: "1,589 €/L".into(), dist: "1,4 km".into(), lat: 45.745, lon: 4.835 },
+                StationHud { available: true, name: "E.Leclerc · Villeurbanne".into(), price: "1,615 €/L".into(), dist: "2,8 km".into(), lat: 45.768, lon: 4.882 },
+                StationHud { available: true, name: "Intermarché · Vénissieux".into(), price: "1,629 €/L".into(), dist: "3,9 km".into(), lat: 45.712, lon: 4.865 },
+            ];
+        }
+
+        InfotainmentHud {
+            cockpit_theme: theme,
+            media_title,
+            media_artist,
+            media_app,
+            media_playing,
+            media_active,
+            weather_temp,
+            weather_icon,
+            weather_detail,
+            weather_available,
+            fuel_price_label,
+            home_action_visible,
+            home_action_label,
+            phone_app_connected,
+            valet_active,
+            stations,
+        }
+    }
+
+    pub fn navigate_station(&mut self, idx: i32) {
+        let info = self.infotainment_hud();
+        let i = idx as usize;
+        if i >= 3 || !info.stations[i].available {
+            self.notice = "Aucune station sélectionnée.".into();
+            return;
+        }
+        let st = &info.stations[i];
+        if self.dry_run {
+            self.notice = format!("Guidage Waze envoyé : {} (aperçu).", st.name);
+            return;
+        }
+        let safe_label = st.name.replace('"', "").replace('\\', "");
+        let body = format!(r#"{{"lat":{:.6},"lon":{:.6},"label":"{}"}}"#, st.lat, st.lon, safe_label);
+        self.request_obd_post_json(
+            "/api/nav/trigger",
+            &body,
+            &format!("Guidage Waze envoyé à l'iPhone : {}", st.name),
+        );
+        self.notice = self.diag_feedback.clone();
+    }
+
+    pub fn toggle_valet_mode(&mut self) {
+        let active = self.infotainment_hud().valet_active;
+        if self.dry_run {
+            let next = !active;
+            let _ = fs::write(self.paths.bridge.join("valet-active.txt"), if next { "1\n" } else { "0\n" });
+            self.notice = if next {
+                "Mode Garagiste activé (aperçu).".into()
+            } else {
+                "Mode Garagiste arrêté (aperçu).".into()
+            };
+            return;
+        }
+        if active {
+            self.request_obd_post("/api/valet/stop", "Mode Garagiste arrêté · rapport prêt sur iPhone.");
+        } else {
+            self.request_obd_post("/api/valet/start", "Mode Garagiste activé · audit trajets & moteur froid actif.");
+        }
+        self.notice = self.diag_feedback.clone();
+    }
+
+    pub fn request_obd_post_json(&mut self, endpoint: &str, json_body: &str, ok_msg: &str) {
+        if self.dry_run {
+            self.diag_feedback = format!("{ok_msg} (aperçu)");
+            return;
+        }
+        let req = format!(
+            "POST {endpoint} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json_body.len(),
+            json_body
+        );
+        match TcpStream::connect_timeout(
+            &"127.0.0.1:80".parse().unwrap(),
+            Duration::from_millis(600),
+        ) {
+            Ok(mut stream) => {
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+                if stream.write_all(req.as_bytes()).is_ok() {
+                    self.diag_feedback = ok_msg.into();
+                } else {
+                    self.diag_feedback = "Erreur envoi requête Pi.".into();
+                }
+            }
+            Err(_) => {
+                self.diag_feedback = "Service Pi indisponible.".into();
+            }
+        }
+    }
+
+    pub fn trigger_home_action(&mut self) {
+        let label = self.infotainment_hud().home_action_label;
+        if self.dry_run {
+            self.notice = format!("Domotique « {label} » déclenchée (aperçu).");
+            return;
+        }
+        self.request_obd_post("/api/home/trigger", &format!("Commande « {label} » envoyée à l'iPhone…"));
+        self.notice = self.diag_feedback.clone();
+    }
+
+    pub fn capture_blackbox(&mut self) {
+        if self.dry_run {
+            self.notice = "Boîte Noire : 60 dernières secondes sauvegardées (aperçu).".into();
+            self.diag_feedback = "Boîte Noire : 60 s sauvegardées (aperçu).".into();
+            return;
+        }
+        self.request_obd_post("/api/blackbox/capture", "Boîte Noire : 60 dernières secondes sauvegardées.");
+        self.notice = self.diag_feedback.clone();
+    }
+
+    pub fn media_control(&mut self, action: &str) {
+        let code: u8 = match action {
+            "prev" => 5,
+            "next" => 4,
+            _ => 3, // play/pause toggle
+        };
+        if self.dry_run {
+            self.notice = match action {
+                "prev" => "⏮ Piste précédente (aperçu).".into(),
+                "next" => "⏭ Piste suivante (aperçu).".into(),
+                _ => "⏯ Lecture / Pause (aperçu).".into(),
+            };
+            return;
+        }
+        let target = self.paths.bridge.join("video.sock.touch");
+        if let Some(sock) = &self.control_sock {
+            let _ = sock.send_to(&[0x20, code], &target);
         }
     }
 
@@ -870,14 +1474,7 @@ impl DashboardController {
                 return cached.clone();
             }
         }
-        let formatted = Command::new("date")
-            .arg("+%H:%M")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| s.len() == 5 && s.contains(':'))
-            .unwrap_or_else(|| "--:--".into());
+        let formatted = format_local_hhmm().unwrap_or_else(|| "--:--".into());
         am.clock_cache = Some((formatted.clone(), Instant::now()));
         formatted
     }
@@ -913,7 +1510,8 @@ impl DashboardController {
         format!("WIFI:T:WPA;S:{};P:{};;", esc(&ssid), esc(&pass))
     }
 
-    /// Evaluates live OBD telemetry for critical CarPlay alert flashes (4.5 s overlay).
+    /// Evaluates live OBD telemetry for critical CarPlay alert flashes (4.5 s overlay)
+    /// AND automatic End-of-Trip Summary cards (15 s overlay at engine shutoff).
     /// Returns `(current_flash, optional_aa_control_event: Some(9)=SHOW or Some(10)=HIDE)`.
     pub fn poll_alert_flash(&self) -> (AlertFlash, Option<u8>) {
         let mut am = self.alerts.borrow_mut();
@@ -924,45 +1522,162 @@ impl DashboardController {
         if let Some((_, started)) = am.active {
             if started.elapsed() >= Duration::from_millis(4500) {
                 am.active = None;
-                ctrl_event = Some(10); // ALERT_FLASH_HIDE -> return to CarPlay
+                if am.active_summary.is_none() {
+                    ctrl_event = Some(10); // ALERT_FLASH_HIDE -> return to CarPlay
+                }
             }
         }
 
-        // Check manual test flash trigger written by POST /api/alert/test (works even with real Vgate or CarPlay active!)
-        let trigger_path = self.paths.bridge.join("alert-test.txt");
-        if let Ok(text) = fs::read_to_string(&trigger_path) {
-            let _ = fs::remove_file(&trigger_path);
-            let mut parts = text.trim().splitn(3, '|');
-            let severity = parts.next().unwrap_or("critical").to_string();
-            let title = parts.next().unwrap_or("RÉGÉNÉRATION FAP EN COURS").to_string();
-            let subtitle = parts
-                .next()
-                .unwrap_or("Échappement 624 °C · Ne coupez pas le moteur !")
-                .to_string();
-            let flash = AlertFlash {
-                active: true,
-                severity,
-                title,
-                subtitle,
-            };
+        // Auto-expire active End-of-Trip Summary after 15 seconds
+        if let Some((_, started)) = am.active_summary {
+            if started.elapsed() >= Duration::from_secs(15) {
+                am.active_summary = None;
+                if am.active.is_none() {
+                    ctrl_event = Some(10);
+                }
+            }
+        }
+
+        // Check pending Turbo Cool-Down flash generated by perf_hud()
+        if let Some(flash) = self.perf.borrow_mut().cooldown_flash_pending.take() {
             am.active = Some((flash.clone(), now));
             return (flash, Some(9));
         }
 
-        let raw = Self::read_trimmed(&self.paths.bridge.join("obd.json")).unwrap_or_default();
-        let connected = json_bool(&raw, "connected");
+        // Check manual test flash trigger written by POST /api/alert/test
+        let trigger_path = self.paths.bridge.join("alert-test.txt");
+        if trigger_path.exists() {
+            if let Ok(text) = fs::read_to_string(&trigger_path) {
+                let _ = fs::remove_file(&trigger_path);
+                let mut parts = text.trim().splitn(3, '|');
+                let severity = parts.next().unwrap_or("critical").to_string();
+                let title = parts.next().unwrap_or("RÉGÉNÉRATION FAP EN COURS").to_string();
+                let subtitle = parts
+                    .next()
+                    .unwrap_or("Échappement 624 °C · Ne coupez pas le moteur !")
+                    .to_string();
+                let flash = AlertFlash {
+                    active: true,
+                    severity,
+                    title,
+                    subtitle,
+                };
+                am.active = Some((flash.clone(), now));
+                return (flash, Some(9));
+            }
+        }
+
+        // Check manual End-of-Trip Summary test trigger (POST /api/trip-summary/test)
+        let summary_trigger = self.paths.bridge.join("trip-summary-test.txt");
+        if summary_trigger.exists() {
+            let _ = fs::remove_file(&summary_trigger);
+            let fuel_price = self.fuel_price_eur();
+            let card = build_trip_summary_card(
+                if am.snap_dist_km >= 0.3 { am.snap_dist_km } else { 18.4 },
+                if am.snap_dur_s >= 30.0 { am.snap_dur_s } else { 1140.0 },
+                if am.snap_avg_l100 > 0.5 { am.snap_avg_l100 } else { 5.2 },
+                if am.snap_fuel_l > 0.02 { am.snap_fuel_l } else { 0.96 },
+                if am.snap_eco_score > 0 { am.snap_eco_score } else { 86 },
+                if am.snap_g_peak > 0.05 { am.snap_g_peak } else { 0.36 },
+                if am.snap_vmax_kmh >= 5.0 { am.snap_vmax_kmh } else { 118.0 },
+                fuel_price,
+                am.snap_dpf_regen,
+                am.snap_turbo_hot,
+            );
+            am.active_summary = Some((card, now));
+            return (am.active.as_ref().map(|(f, _)| f.clone()).unwrap_or_default(), Some(9));
+        }
+
+        // Only re-read obd.json when its mtime actually changed (saves ~95% disk reads on Pi Zero 2 W!)
+        let obd_path = self.paths.bridge.join("obd.json");
+        let cur_mtime = fs::metadata(&obd_path).and_then(|m| m.modified()).ok();
+        if cur_mtime != am.last_poll_mtime {
+            am.last_poll_mtime = cur_mtime;
+            am.last_poll_raw = Self::read_trimmed(&obd_path).unwrap_or_default();
+        }
+        let raw_owned = std::mem::take(&mut am.last_poll_raw);
+        let raw = raw_owned.as_str();
+        let connected = json_bool(raw, "connected");
+        let rpm = if connected { json_num(raw, "rpm").unwrap_or(0.0) } else { 0.0 };
+        let spd = if connected { json_num(raw, "speed_kmh").unwrap_or(0.0) } else { 0.0 };
+        let batt = if connected { json_num(raw, "battery_v") } else { None };
+        let trip_active_now = raw.contains("\"active_trip\":{") || raw.contains("\"active_trip\": {");
+
+        // Automatic End-of-Trip Summary tracking (with Start&Stop guard)
+        if connected && rpm >= 450.0 {
+            // Engine running (or restarted from Start&Stop): dismiss any summary immediately
+            if am.active_summary.take().is_some() && am.active.is_none() {
+                ctrl_event = Some(10);
+            }
+            am.was_engine_running = true;
+            am.engine_off_since = None;
+            am.trip_summary_shown_for_run = false;
+
+            if trip_active_now {
+                am.had_active_trip = true;
+                if let Some(d) = extract_trip_num(raw, "distance_km") { am.snap_dist_km = d; }
+                if let Some(s) = extract_trip_num(raw, "duration_s") { am.snap_dur_s = s; }
+                if let Some(a) = extract_trip_num(raw, "avg_l_per_100km") { am.snap_avg_l100 = a; }
+                if let Some(f) = extract_trip_num(raw, "fuel_used_l") { am.snap_fuel_l = f; }
+                if let Some(e) = extract_trip_num(raw, "eco_score") { am.snap_eco_score = e.round() as i32; }
+                if let Some(v) = extract_trip_num(raw, "max_speed_kmh") { am.snap_vmax_kmh = am.snap_vmax_kmh.max(v); }
+            }
+            am.snap_vmax_kmh = am.snap_vmax_kmh.max(spd);
+            let (gp, turbo_hot) = {
+                let p = self.perf.borrow();
+                (p.g_peak, p.turbo_heat >= 24.0 || p.cooldown_remaining_s > 0.0)
+            };
+            am.snap_g_peak = am.snap_g_peak.max(gp);
+            am.snap_dpf_regen = json_bool(raw, "dpf_regen_active");
+            am.snap_turbo_hot = turbo_hot;
+        } else if am.was_engine_running && !am.trip_summary_shown_for_run {
+            // Engine stopped or ECU link dropped after ignition OFF
+            let real_trip = am.snap_dist_km >= 0.3 || am.snap_dur_s >= 45.0;
+            let trip_just_finalized = am.had_active_trip && !trip_active_now;
+            let off_since = *am.engine_off_since.get_or_insert(now);
+            let ignition_off_likely = !connected || batt.is_some_and(|v| v < 12.75);
+            let sustained_shutoff = spd < 1.0 && off_since.elapsed() >= Duration::from_millis(2500) && ignition_off_likely;
+
+            if real_trip && (trip_just_finalized || sustained_shutoff) {
+                let fuel_price = self.fuel_price_eur();
+                let card = build_trip_summary_card(
+                    am.snap_dist_km,
+                    am.snap_dur_s,
+                    am.snap_avg_l100,
+                    am.snap_fuel_l,
+                    am.snap_eco_score,
+                    am.snap_g_peak,
+                    am.snap_vmax_kmh,
+                    fuel_price,
+                    am.snap_dpf_regen,
+                    am.snap_turbo_hot,
+                );
+                am.active_summary = Some((card, now));
+                am.trip_summary_shown_for_run = true;
+                am.had_active_trip = false;
+                am.was_engine_running = false;
+                // Reset snapshot accumulators so the next drive on the same Pi boot starts fresh
+                am.snap_dist_km = 0.0;
+                am.snap_dur_s = 0.0;
+                am.snap_avg_l100 = 0.0;
+                am.snap_fuel_l = 0.0;
+                am.snap_eco_score = 0;
+                am.snap_g_peak = 0.0;
+                am.snap_vmax_kmh = 0.0;
+                ctrl_event = Some(9); // Show summary card cleanly over CarPlay with soft chime
+            }
+        }
+
         if connected {
-            let dpf_regen = json_bool(&raw, "dpf_regen_active");
-            let coolant = json_num(&raw, "coolant_c");
-            let batt = json_num(&raw, "battery_v");
-            let rpm = json_num(&raw, "rpm").unwrap_or(0.0);
-            let dtcs: BTreeSet<String> = extract_dtc_codes(&raw).into_iter().collect();
+            let dpf_regen = json_bool(raw, "dpf_regen_active");
+            let coolant = json_num(raw, "coolant_c");
+            let dtcs: BTreeSet<String> = extract_dtc_codes(raw).into_iter().collect();
 
             let mut candidate: Option<AlertFlash> = None;
 
             // 1. FAP Regen rising edge
             if dpf_regen && !am.was_dpf_regen {
-                let t = json_num(&raw, "dpf_temp_c")
+                let t = json_num(raw, "dpf_temp_c")
                     .map(|c| format!("Échappement {:.0} °C · Ne coupez pas le moteur !", c))
                     .unwrap_or_else(|| "Ne coupez pas le moteur jusqu'à la fin !".into());
                 candidate = Some(AlertFlash {
@@ -1000,9 +1715,9 @@ impl DashboardController {
                 }
             }
 
-            // 3. Low alternator voltage while running (< 13.4 V sustained 6 s)
+            // 3. Low alternator voltage while running (< 12.6 V sustained 6 s -> real alternator/belt fault)
             if let Some(v) = batt {
-                if rpm >= 450.0 && v > 6.0 && v < 13.4 {
+                if rpm >= 450.0 && v > 6.0 && v < 12.6 {
                     let since = *am.low_batt_since.get_or_insert(now);
                     if since.elapsed() >= Duration::from_secs(6)
                         && am.last_low_batt_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(300))
@@ -1011,9 +1726,9 @@ impl DashboardController {
                         am.last_low_batt_at = Some(now);
                         candidate = Some(AlertFlash {
                             active: true,
-                            severity: "warning".into(),
-                            title: "CHARGE BATTERIE FAIBLE".into(),
-                            subtitle: format!("Tension alternateur {:.2} V (< 13,4 V)", v),
+                            severity: "critical".into(),
+                            title: "DÉFAUT ALTERNATEUR / BATTERIE".into(),
+                            subtitle: format!("Tension critique moteur tournant : {:.2} V (< 12,6 V)", v),
                         });
                     }
                 } else {
@@ -1043,6 +1758,7 @@ impl DashboardController {
             }
         }
 
+        am.last_poll_raw = raw_owned;
         let current = am
             .active
             .as_ref()
@@ -1057,6 +1773,40 @@ impl DashboardController {
             .as_ref()
             .map(|(f, _)| f.clone())
             .unwrap_or_default()
+    }
+
+    pub fn active_trip_summary(&self) -> TripSummaryCard {
+        let am = self.alerts.borrow();
+        am.active_summary
+            .as_ref()
+            .map(|(s, _)| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn dismiss_trip_summary(&mut self) {
+        let mut am = self.alerts.borrow_mut();
+        let had = am.active_summary.take().is_some();
+        let still_alert = am.active.is_some();
+        drop(am);
+        if had && !still_alert {
+            self.shell_action(10);
+        }
+    }
+
+    pub fn trigger_demo_trip_summary(&mut self, dpf_interrupted: bool) {
+        let card = build_trip_summary_card(
+            18.4,
+            1140.0,
+            5.2,
+            0.96,
+            86,
+            0.36,
+            118.0,
+            self.fuel_price_eur(),
+            dpf_interrupted,
+            false,
+        );
+        self.alerts.borrow_mut().active_summary = Some((card, Instant::now()));
     }
 
     pub fn dismiss_alert_flash(&mut self) {
@@ -1120,19 +1870,43 @@ impl DashboardController {
     }
 
     fn read_options(&self) -> BTreeMap<String, String> {
+        let path = self.paths.settings.join("options.txt");
+        let cur_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let mut cache = self.options_cache.borrow_mut();
+        if cur_mtime.is_some() && cache.0 == cur_mtime {
+            return cache.1.clone();
+        }
         let mut map = BTreeMap::new();
-        if let Ok(content) = fs::read_to_string(self.paths.settings.join("options.txt")) {
+        if let Ok(content) = fs::read_to_string(&path) {
             for line in content.lines() {
                 if let Some((k, v)) = line.split_once('=') {
                     map.insert(k.trim().to_string(), v.trim().to_string());
                 }
             }
         }
+        cache.0 = cur_mtime;
+        cache.1 = map.clone();
         map
     }
 
     pub fn option(&self, key: &str, fallback: &str) -> String {
-        self.read_options()
+        let path = self.paths.settings.join("options.txt");
+        let cur_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let mut cache = self.options_cache.borrow_mut();
+        if cur_mtime.is_none() || cache.0 != cur_mtime {
+            let mut map = BTreeMap::new();
+            if let Ok(content) = fs::read_to_string(&path) {
+                for line in content.lines() {
+                    if let Some((k, v)) = line.split_once('=') {
+                        map.insert(k.trim().to_string(), v.trim().to_string());
+                    }
+                }
+            }
+            cache.0 = cur_mtime;
+            cache.1 = map;
+        }
+        cache
+            .1
             .get(key)
             .cloned()
             .unwrap_or_else(|| fallback.to_string())
@@ -1143,16 +1917,20 @@ impl DashboardController {
         let mut map = self.read_options();
         map.insert(key.to_string(), value.to_string());
         let mut out = String::new();
-        for (k, v) in map {
-            out.push_str(&k);
+        for (k, v) in &map {
+            out.push_str(k);
             out.push('=');
-            out.push_str(&v);
+            out.push_str(v);
             out.push('\n');
         }
         if let Err(err) = atomic_write(&self.paths.settings.join("options.txt"), out.as_bytes(), true)
         {
             self.notice = format!("Erreur sauvegarde : {err}");
         } else {
+            let new_mtime = fs::metadata(self.paths.settings.join("options.txt"))
+                .and_then(|m| m.modified())
+                .ok();
+            *self.options_cache.borrow_mut() = (new_mtime, map);
             self.notice = "Réglage enregistré · redémarrez CarPlay pour appliquer.".into();
         }
     }
@@ -1383,6 +2161,99 @@ impl DashboardController {
     }
 }
 
+/// Fast in-process local HH:MM clock via POSIX `localtime_r` (avoids fork/exec of `date` on Pi Zero 2 W).
+fn format_local_hhmm() -> Option<String> {
+    #[repr(C)]
+    struct RawTm {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+        _extra: [i64; 4], // Covers tm_gmtoff + tm_zone on glibc, musl, and macOS
+    }
+    unsafe extern "C" {
+        fn localtime_r(timep: *const i64, result: *mut RawTm) -> *mut RawTm;
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    let mut tm = RawTm {
+        tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 0, tm_mon: 0,
+        tm_year: 0, tm_wday: 0, tm_yday: 0, tm_isdst: 0, _extra: [0; 4],
+    };
+    let ptr = unsafe { localtime_r(&secs, &mut tm) };
+    if ptr.is_null() || !(0..=23).contains(&tm.tm_hour) || !(0..=59).contains(&tm.tm_min) {
+        return None;
+    }
+    Some(format!("{:02}:{:02}", tm.tm_hour, tm.tm_min))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_trip_summary_card(
+    dist_km: f64,
+    dur_s: f64,
+    avg_l100: f64,
+    fuel_l: f64,
+    eco_score: i32,
+    g_peak: f64,
+    vmax_kmh: f64,
+    fuel_price: f64,
+    dpf_interrupted: bool,
+    turbo_hot: bool,
+) -> TripSummaryCard {
+    let mins = (dur_s.max(0.0) as u64) / 60;
+    let duration = if mins >= 60 {
+        format!("{}h{:02}", mins / 60, mins % 60)
+    } else if mins >= 1 {
+        format!("{mins} min")
+    } else {
+        format!("{} s", dur_s.round().max(1.0) as u64)
+    };
+    let eff_fuel = if fuel_l >= 0.01 {
+        fuel_l
+    } else {
+        dist_km * (if avg_l100 > 0.5 { avg_l100 } else { 5.4 }) / 100.0
+    };
+    let cost_eur = format!("{:.2} €", eff_fuel * fuel_price).replace('.', ",");
+    let distance = format!("{:.1} km", dist_km).replace('.', ",");
+    let avg = if avg_l100 > 0.5 {
+        format!("{:.1} L/100", avg_l100).replace('.', ",")
+    } else {
+        "—".into()
+    };
+    let g_text = format!("{:.2} G", g_peak).replace('.', ",");
+    let vmax = if vmax_kmh >= 1.0 {
+        format!("{:.0} km/h", vmax_kmh)
+    } else {
+        "—".into()
+    };
+    let (status_ok, status_label) = if dpf_interrupted {
+        (false, "FAP interrompu · Finissez au prochain trajet".into())
+    } else if turbo_hot {
+        (false, "Turbo chaud · Refroidissement recommandé".into())
+    } else {
+        (true, "Turbo & FAP OK".into())
+    };
+    TripSummaryCard {
+        active: true,
+        distance,
+        duration,
+        avg_l100: avg,
+        cost_eur,
+        eco_score: eco_score.clamp(0, 100),
+        g_peak: g_text,
+        vmax,
+        status_ok,
+        status_label,
+    }
+}
+
 pub fn valid_radio_name(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() || bytes.len() > 32 {
@@ -1428,5 +2299,73 @@ mod tests {
         assert!(!valid_radio_name(" leading"));
         assert!(!valid_radio_name("bad/name"));
         assert!(!valid_radio_name(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn zero_alloc_json_helpers_parse_cleanly() {
+        let j = r#"{"connected":true,"rpm":2450,"gear":"4","coolant_c":null,"dpf_regen_active":false,"active_trip":{"distance_km":18.4,"duration_s":1140,"fuel_used_l":0.96,"avg_l_per_100km":5.2,"eco_score":86}}"#;
+        assert!(json_bool(j, "connected"));
+        assert!(!json_bool(j, "dpf_regen_active"));
+        assert_eq!(json_num(j, "rpm"), Some(2450.0));
+        assert_eq!(json_num(j, "coolant_c"), None);
+        assert_eq!(json_str(j, "gear"), Some("4"));
+        assert_eq!(extract_trip_num(j, "distance_km"), Some(18.4));
+        assert_eq!(extract_trip_num(j, "eco_score"), Some(86.0));
+    }
+
+    #[test]
+    fn local_hhmm_formats_without_subprocess() {
+        let s = format_local_hhmm().expect("valid local HH:MM");
+        assert_eq!(s.len(), 5);
+        assert_eq!(&s[2..3], ":");
+    }
+
+    #[test]
+    fn auto_trip_summary_triggers_on_finalization_and_clears_on_restart() {
+        let tmp = std::env::temp_dir().join(format!("cfx-trip-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let paths = Paths {
+            settings: tmp.clone(),
+            assets: tmp.clone(),
+            runtime: tmp.clone(),
+            bridge: tmp.clone(),
+        };
+        let ctrl = DashboardController::new(paths, true);
+
+        // 1. Running with active trip
+        fs::write(
+            tmp.join("obd.json"),
+            r#"{"connected":true,"rpm":2100,"speed_kmh":88,"battery_v":14.2,"active_trip":{"distance_km":12.6,"duration_s":780,"avg_l_per_100km":5.1,"fuel_used_l":0.64,"eco_score":88}}"#,
+        ).unwrap();
+        let (_, ev1) = ctrl.poll_alert_flash();
+        assert_eq!(ev1, None);
+        assert!(!ctrl.active_trip_summary().active);
+
+        // 2. Ignition OFF + trip finalized (active_trip removed)
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(
+            tmp.join("obd.json"),
+            r#"{"connected":false,"rpm":0,"speed_kmh":0,"battery_v":12.4}"#,
+        ).unwrap();
+        let (_, ev2) = ctrl.poll_alert_flash();
+        assert_eq!(ev2, Some(9));
+        let card = ctrl.active_trip_summary();
+        assert!(card.active);
+        assert_eq!(card.distance, "12,6 km");
+        assert_eq!(card.duration, "13 min");
+        assert!(card.status_ok);
+
+        // 3. Engine restarts (Start&Stop guard) -> immediately dismisses summary
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(
+            tmp.join("obd.json"),
+            r#"{"connected":true,"rpm":850,"speed_kmh":0,"battery_v":14.1}"#,
+        ).unwrap();
+        let (_, ev3) = ctrl.poll_alert_flash();
+        assert_eq!(ev3, Some(10));
+        assert!(!ctrl.active_trip_summary().active);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

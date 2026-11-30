@@ -261,60 +261,7 @@ component QuickCard inherits Rectangle {
     }
 }
 
-component TelemetryCard inherits Rectangle {
-    in property <string> label;
-    in property <string> value;
-    in property <string> hint;
-    in property <color> accent-color: Palette.accent;
-
-    border-radius: 16px;
-    background: Palette.surface;
-    border-width: 1px;
-    border-color: Palette.border;
-
-    VerticalLayout {
-        padding: 16px;
-        spacing: 6px;
-        alignment: space-between;
-
-        HorizontalLayout {
-            spacing: 7px;
-            alignment: start;
-
-            Rectangle {
-                width: 8px;
-                height: 8px;
-                y: 4px;
-                border-radius: 4px;
-                background: root.accent-color;
-            }
-
-            Text {
-                text: root.label;
-                font-size: 12px;
-                font-weight: 600;
-                color: Palette.muted;
-                overflow: elide;
-            }
-        }
-
-        Text {
-            text: root.value;
-            font-size: 20px;
-            font-weight: 700;
-            color: Palette.ink;
-            overflow: elide;
-        }
-
-        Text {
-            text: root.hint;
-            font-size: 11px;
-            font-weight: 400;
-            color: Palette.subtle;
-            overflow: elide;
-        }
-    }
-}
+// TelemetryCard removed (replaced by live Stations Gazole & Outils page)
 
 component KeyCap inherits Rectangle {
     in property <string> label;
@@ -449,9 +396,49 @@ export component DashboardWindow inherits Window {
     in property <string> perf-oil-temp: "—";
     in property <int> perf-dtc-count: 0;
     in property <string> perf-dtc-list: "Aucun code défaut enregistré · Moteur sain";
+    in property <string> perf-turbo-cooldown-state: ""; // "" | "hot" | "cool"
+    in property <string> perf-turbo-cooldown-text: "";
+    in property <float> perf-turbo-heat-ratio: 0.0;
+    in property <string> perf-batt-health-state: ""; // "" | "good" | "warn" | "bad"
+    in property <string> perf-batt-health-label: "—";
+    in property <string> perf-batt-crank-min: "Min —";
+    in property <bool> perf-records-saved: false;
+    in property <int> perf-shift-led-level: 0;
+    in property <bool> perf-cold-engine: false;
+    in property <string> perf-trip-cost-eur: "0,00 €";
     in property <bool> dtc-clear-armed: false;
     in property <string> diag-feedback: "";
     in property <string> clock-time: "--:--";
+
+    // Infotainment Home widgets & Cockpit Theme ("corsa" | "quadrifoglio" | "minimal")
+    in property <string> cockpit-theme: "corsa";
+    in property <string> media-title: "En attente de lecture";
+    in property <string> media-artist: "Lancez Spotify ou Apple Music";
+    in property <string> media-app: "CarPlay";
+    in property <bool> media-playing: false;
+    in property <bool> media-active: false;
+    in property <string> weather-temp: "— °C";
+    in property <string> weather-icon: "☁️";
+    in property <string> weather-detail: "Synchro météo iPhone";
+    in property <bool> weather-available: false;
+    in property <string> fuel-price-label: "1,69 €/L";
+    in property <bool> home-action-visible: false;
+    in property <string> home-action-label: "Portail";
+    in property <bool> phone-app-connected: true;
+    in property <bool> valet-active: false;
+    in property <string> perf-intake-temp: "—";
+    in property <bool> st0-ok: false;
+    in property <string> st0-name: "";
+    in property <string> st0-price: "";
+    in property <string> st0-dist: "";
+    in property <bool> st1-ok: false;
+    in property <string> st1-name: "";
+    in property <string> st1-price: "";
+    in property <string> st1-dist: "";
+    in property <bool> st2-ok: false;
+    in property <string> st2-name: "";
+    in property <string> st2-price: "";
+    in property <string> st2-dist: "";
 
     // Real scannable QR codes (Wi-Fi AP + Web Admin)
     in property <image> qr-wifi-image;
@@ -465,14 +452,34 @@ export component DashboardWindow inherits Window {
     in property <string> alert-flash-title: "";
     in property <string> alert-flash-subtitle: "";
 
+    // 15-second Automatic End-of-Trip Summary overlay (Porsche / Audi style at engine shutoff)
+    in property <bool> trip-summary-active: false;
+    in property <string> trip-summary-distance: "0,0 km";
+    in property <string> trip-summary-duration: "0 min";
+    in property <string> trip-summary-avg-l100: "—";
+    in property <string> trip-summary-cost-eur: "0,00 €";
+    in property <int> trip-summary-eco-score: 0;
+    in property <string> trip-summary-g-peak: "0,00 G";
+    in property <string> trip-summary-vmax: "—";
+    in property <bool> trip-summary-status-ok: true;
+    in property <string> trip-summary-status-label: "Turbo & FAP OK";
+
     // Callbacks handled in Rust
     callback navigate(string);
     callback reset-perf();
     callback toggle-fuel-type();
     callback set-perf-tab(string);
+    callback set-cockpit-theme(string);
+    callback cycle-cockpit-theme();
+    callback media-control(string);
     callback diag-read-dtcs();
     callback diag-clear-dtcs();
+    callback trigger-home-action();
+    callback capture-blackbox();
+    callback navigate-station(int);
+    callback toggle-valet-mode();
     callback dismiss-alert();
+    callback dismiss-trip-summary();
     callback test-alert-flash();
     callback start-carplay();
     callback restart-carplay();
@@ -733,6 +740,13 @@ export component DashboardWindow inherits Window {
                 }
 
                 NavRailButton {
+                    label: "Stations";
+                    active: root.active-page == "stations";
+                    icon-commands: "M 5 20 L 5 5 C 5 4 5.8 3 7 3 L 13 3 C 14.2 3 15 4 15 5 L 15 20 M 4 20 L 16 20 M 7.5 6.5 L 12.5 6.5 L 12.5 10.5 L 7.5 10.5 Z M 15 8 L 18 8 L 19 10 L 19 16 C 19 17.5 17 17.5 17 16 L 17 12 L 15 12";
+                    clicked => { root.navigate("stations"); }
+                }
+
+                NavRailButton {
                     label: "Réglages";
                     active: root.active-page == "settings";
                     icon-commands: "M 4 7 L 20 7 M 9 4 L 9 10 M 4 17 L 20 17 M 15 14 L 15 20";
@@ -744,13 +758,6 @@ export component DashboardWindow inherits Window {
                     active: root.active-page == "network" || root.active-page == "keyboard";
                     icon-commands: "M 5 12.5 C 8.9 9 15.1 9 19 12.5 M 8.5 16 C 10.5 14.2 13.5 14.2 15.5 16 M 2 9 C 7.6 4 16.4 4 22 9 M 12 19.5 L 12.01 19.5";
                     clicked => { root.navigate("network"); }
-                }
-
-                NavRailButton {
-                    label: "Système";
-                    active: root.active-page == "system";
-                    icon-commands: "M 4 14 L 8 14 L 10.5 7 L 13.5 17 L 16 12 L 20 12";
-                    clicked => { root.navigate("system"); }
                 }
 
                 Rectangle { vertical-stretch: 1; }
@@ -789,9 +796,9 @@ export component DashboardWindow inherits Window {
                     Text {
                         text: root.active-page == "home" ? "CarFluxoid"
                             : root.active-page == "perf" ? "Perf · Sport & G-Force"
+                            : root.active-page == "stations" ? "Stations Gazole & Outils"
                             : root.active-page == "settings" ? "Réglages CarPlay"
                             : root.active-page == "network" ? "Wi-Fi & Bluetooth"
-                            : root.active-page == "system" ? "Système & Capteurs"
                             : root.edit-target == "wifi" ? "Nom du Wi-Fi"
                             : "Nom Bluetooth";
                         font-size: 24px;
@@ -805,15 +812,21 @@ export component DashboardWindow inherits Window {
                     spacing: 8px;
                     alignment: end;
 
-                    StatusPill {
+                    if root.valet-active: StatusPill {
                         y: 8px;
-                        text: root.cpu-temp;
-                        dot-color: Palette.accent;
+                        text: "Garagiste";
+                        dot-color: Palette.amber;
                     }
 
                     StatusPill {
                         y: 8px;
-                        text: root.night-status;
+                        text: root.obd-connected ? "Vgate OK" : "OBD —";
+                        dot-color: root.obd-connected ? Palette.accent : Palette.muted;
+                    }
+
+                    StatusPill {
+                        y: 8px;
+                        text: root.cpu-temp;
                         dot-color: Palette.blue;
                     }
 
@@ -850,141 +863,272 @@ export component DashboardWindow inherits Window {
                     vertical-stretch: 1;
                     spacing: 12px;
 
-                    // LEFT: HERO CARPLAY + DIGITAL CLOCK
-                    Rectangle {
+                    // LEFT COLUMN: CARPLAY HERO + WEATHER + LIVE MEDIA CONTROLS
+                    VerticalLayout {
                         horizontal-stretch: 11;
-                        border-radius: 20px;
-                        background: root.day-mode
-                            ? @linear-gradient(145deg, #0d3b3e 0%, #0a2533 100%)
-                            : @linear-gradient(145deg, #10323a 0%, #0d1d2e 60%, #091322 100%);
-                        border-width: 1.5px;
-                        border-color: #1f5c63;
+                        spacing: 10px;
 
-                        VerticalLayout {
-                            padding: 18px;
-                            spacing: 10px;
-                            alignment: space-between;
+                        // FULL-SURFACE CLICKABLE CARPLAY HERO + CLOCK + WEATHER
+                        Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 18px;
+                            background: (card_cp_ta.pressed || cp_ta.pressed)
+                                ? @linear-gradient(145deg, #16555c 0%, #103a49 60%, #0b2433 100%)
+                                : root.day-mode
+                                    ? @linear-gradient(145deg, #0d3b3e 0%, #0a2533 100%)
+                                    : @linear-gradient(145deg, #10323a 0%, #0d1d2e 60%, #091322 100%);
+                            border-width: 1.5px;
+                            border-color: (card_cp_ta.pressed || cp_ta.pressed) ? #22e3c3 : #1f5c63;
 
-                            // Top row: Live status pill + Big Clock
-                            HorizontalLayout {
+                            // Entire card launches CarPlay on tap!
+                            card_cp_ta := TouchArea { clicked => { root.start-carplay(); } }
+
+                            VerticalLayout {
+                                padding: 15px;
+                                spacing: 8px;
                                 alignment: space-between;
 
+                                // Top row: Live status + Clock + full-width Weather strip
                                 VerticalLayout {
-                                    spacing: 4px;
-                                    alignment: start;
+                                    spacing: 6px;
 
-                                    Rectangle {
-                                        height: 26px;
-                                        width: 126px;
-                                        border-radius: 13px;
-                                        background: #14494e;
-                                        border-width: 1px;
-                                        border-color: #24787a;
+                                    HorizontalLayout {
+                                        alignment: space-between;
 
-                                        HorizontalLayout {
-                                            padding-left: 9px;
-                                            padding-right: 9px;
-                                            spacing: 6px;
-                                            alignment: center;
-                                            Rectangle {
-                                                width: 7px; height: 7px; y: 9px; border-radius: 3.5px;
-                                                background: #22e3c3;
+                                        Rectangle {
+                                            height: 24px;
+                                            width: 118px;
+                                            y: 4px;
+                                            border-radius: 12px;
+                                            background: #14494e;
+                                            border-width: 1px;
+                                            border-color: #24787a;
+
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                spacing: 6px;
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 7px; height: 7px; y: 8px; border-radius: 3.5px;
+                                                    background: #22e3c3;
+                                                }
+                                                Text {
+                                                    text: "CARPLAY PRÊT";
+                                                    font-size: 10px; font-weight: 700; color: #6ff7df;
+                                                    vertical-alignment: center;
+                                                }
                                             }
-                                            Text {
-                                                text: "CARPLAY PRÊT";
-                                                font-size: 10px; font-weight: 700; color: #6ff7df;
-                                                vertical-alignment: center;
-                                            }
+                                        }
+
+                                        Text {
+                                            text: root.clock-time;
+                                            font-size: 32px;
+                                            font-weight: 700;
+                                            color: #f8fafc;
+                                            vertical-alignment: center;
                                         }
                                     }
 
+                                    // Full-width Local Weather Badge (synced from iPhone Open-Meteo)
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+
+                                        Path {
+                                            width: 15px;
+                                            height: 15px;
+                                            y: 1px;
+                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                            commands: "M 6.5 19 L 18 19 C 20.2 19 22 17.2 22 15 C 22 13 20.5 11.3 18.5 11.1 C 17.8 7.6 14.7 5 11 5 C 6.9 5 3.6 8.3 3.6 12.4 C 3.6 12.8 3.6 13.1 3.7 13.5 C 2.1 14.2 1 15.8 1 17.6 C 1 18.4 1.6 19 2.4 19 Z";
+                                            stroke: #7dd3fc;
+                                            stroke-width: 2.0px;
+                                            stroke-line-cap: round;
+                                            stroke-line-join: round;
+                                            fill: transparent;
+                                        }
+                                        Text {
+                                            text: root.weather-temp;
+                                            font-size: 13px; font-weight: 700; color: #e2f1f8;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: "· " + root.weather-detail;
+                                            font-size: 12px; font-weight: 500; color: #8db3c7;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                // Center Hero Title
+                                VerticalLayout {
+                                    spacing: 3px;
                                     Text {
-                                        text: root.version-text + " · " + root.bluetooth-name;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        color: #7ea3b8;
+                                        text: "Apple CarPlay";
+                                        font-size: 28px;
+                                        font-weight: 700;
+                                        color: #f8fafc;
+                                    }
+                                    Text {
+                                        text: root.auto-start
+                                            ? "Lancement auto actif · Touchez la carte"
+                                            : "Touchez n’importe où sur la carte";
+                                        font-size: 12px;
+                                        color: #93afc4;
                                         overflow: elide;
                                     }
                                 }
 
-                                Text {
-                                    text: root.clock-time;
-                                    font-size: 38px;
-                                    font-weight: 700;
-                                    color: #f8fafc;
-                                    vertical-alignment: top;
-                                }
-                            }
+                                // Primary CTA + Restart button row
+                                HorizontalLayout {
+                                    height: 52px;
+                                    spacing: 8px;
 
-                            // Center Hero Title
-                            VerticalLayout {
-                                spacing: 4px;
-                                Text {
-                                    text: "Apple CarPlay";
-                                    font-size: 30px;
-                                    font-weight: 700;
-                                    color: #f8fafc;
-                                }
-                                Text {
-                                    text: root.auto-start
-                                        ? "Lancement automatique actif · GPS voiture relié"
-                                        : "Touchez ci-dessous pour démarrer sans fil";
-                                    font-size: 12px;
-                                    color: #93afc4;
-                                    overflow: elide;
-                                }
-                            }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        border-radius: 13px;
+                                        background: (card_cp_ta.pressed || cp_ta.pressed) ? #0fb89b
+                                            : @linear-gradient(90deg, #14d4b4 0%, #22c1dc 100%);
 
-                            // Primary CTA + Restart button row
-                            HorizontalLayout {
-                                height: 56px;
-                                spacing: 8px;
-
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    border-radius: 14px;
-                                    background: cp_ta.pressed ? #0fb89b
-                                        : @linear-gradient(90deg, #14d4b4 0%, #22c1dc 100%);
-
-                                    HorizontalLayout {
-                                        padding-left: 16px;
-                                        padding-right: 16px;
-                                        alignment: space-between;
-                                        Text {
-                                            text: "Démarrer CarPlay";
-                                            font-size: 17px;
-                                            font-weight: 700;
-                                            color: #041d1c;
-                                            vertical-alignment: center;
+                                        HorizontalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            alignment: space-between;
+                                            Text {
+                                                text: "Démarrer CarPlay";
+                                                font-size: 16px;
+                                                font-weight: 700;
+                                                color: #041d1c;
+                                                vertical-alignment: center;
+                                            }
+                                            Path {
+                                                width: 20px; height: 20px; y: 16px;
+                                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                                commands: "M 5 12 L 19 12 M 13 6 L 19 12 L 13 18";
+                                                stroke: #041d1c; stroke-width: 2.5px;
+                                                stroke-line-cap: round; stroke-line-join: round; fill: transparent;
+                                            }
                                         }
+
+                                        cp_ta := TouchArea { clicked => { root.start-carplay(); } }
+                                    }
+
+                                    Rectangle {
+                                        width: 52px;
+                                        border-radius: 13px;
+                                        background: rst_ta.pressed ? #264857 : #142c3b;
+                                        border-width: 1px;
+                                        border-color: #275366;
+
                                         Path {
-                                            width: 20px; height: 20px; y: 18px;
+                                            width: 20px; height: 20px; x: 16px; y: 16px;
                                             viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
-                                            commands: "M 5 12 L 19 12 M 13 6 L 19 12 L 13 18";
-                                            stroke: #041d1c; stroke-width: 2.5px;
+                                            commands: "M 20 12 A 8 8 0 1 1 17.5 6.2 M 17.5 3 L 17.5 7 L 13.5 7";
+                                            stroke: #fbbf24; stroke-width: 2.2px;
                                             stroke-line-cap: round; stroke-line-join: round; fill: transparent;
                                         }
-                                    }
 
-                                    cp_ta := TouchArea { clicked => { root.start-carplay(); } }
+                                        rst_ta := TouchArea { clicked => { root.restart-carplay(); } }
+                                    }
+                                }
+                            }
+                        }
+
+                        // LIVE MEDIA WIDGET CARD (NowPlaying + Tactile Prev / Play-Pause / Next)
+                        Rectangle {
+                            height: 80px;
+                            border-radius: 16px;
+                            background: Palette.surface;
+                            border-width: 1px;
+                            border-color: root.media-playing ? Palette.accent-border : Palette.border;
+
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 10px;
+                                alignment: space-between;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: (root.media-playing ? "♪ EN LECTURE · " : "♪ ") + root.media-app;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        color: root.media-playing ? Palette.accent : Palette.muted;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: root.media-title;
+                                        font-size: 15px;
+                                        font-weight: 700;
+                                        color: Palette.ink;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: root.media-artist;
+                                        font-size: 11px;
+                                        font-weight: 500;
+                                        color: Palette.muted;
+                                        overflow: elide;
+                                    }
                                 }
 
-                                Rectangle {
-                                    width: 56px;
-                                    border-radius: 14px;
-                                    background: rst_ta.pressed ? #264857 : #142c3b;
-                                    border-width: 1px;
-                                    border-color: #275366;
+                                // 3 Tactile Media Controls (Vector SVG Prev / Play-Pause / Next)
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: end;
 
-                                    Path {
-                                        width: 22px; height: 22px; x: 17px; y: 17px;
-                                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
-                                        commands: "M 20 12 A 8 8 0 1 1 17.5 6.2 M 17.5 3 L 17.5 7 L 13.5 7";
-                                        stroke: #fbbf24; stroke-width: 2.2px;
-                                        stroke-line-cap: round; stroke-line-join: round; fill: transparent;
+                                    Rectangle {
+                                        width: 40px; height: 42px; y: 9px; border-radius: 10px;
+                                        background: mprev.pressed ? Palette.surface-hover : Palette.surface-alt;
+                                        border-width: 1px; border-color: Palette.border;
+                                        Path {
+                                            width: 18px; height: 18px; x: 11px; y: 12px;
+                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                            commands: "M 6 5 L 6 19 M 18 6 L 9 12 L 18 18 Z";
+                                            stroke: Palette.ink; stroke-width: 2.2px;
+                                            stroke-line-cap: round; stroke-line-join: round;
+                                            fill: Palette.ink;
+                                        }
+                                        mprev := TouchArea { clicked => { root.media-control("prev"); } }
                                     }
-
-                                    rst_ta := TouchArea { clicked => { root.restart-carplay(); } }
+                                    Rectangle {
+                                        width: 44px; height: 42px; y: 9px; border-radius: 10px;
+                                        background: mplay.pressed ? Palette.accent-dark : Palette.accent;
+                                        if root.media-playing: Path {
+                                            width: 18px; height: 18px; x: 13px; y: 12px;
+                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                            commands: "M 6 5 L 10 5 L 10 19 L 6 19 Z M 14 5 L 18 5 L 18 19 L 14 19 Z";
+                                            fill: Palette.accent-ink;
+                                        }
+                                        if !root.media-playing: Path {
+                                            width: 18px; height: 18px; x: 14px; y: 12px;
+                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                            commands: "M 6 4 L 20 12 L 6 20 Z";
+                                            fill: Palette.accent-ink;
+                                        }
+                                        mplay := TouchArea { clicked => { root.media-control("playpause"); } }
+                                    }
+                                    Rectangle {
+                                        width: 40px; height: 42px; y: 9px; border-radius: 10px;
+                                        background: mnext.pressed ? Palette.surface-hover : Palette.surface-alt;
+                                        border-width: 1px; border-color: Palette.border;
+                                        Path {
+                                            width: 18px; height: 18px; x: 11px; y: 12px;
+                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                            commands: "M 18 5 L 18 19 M 6 6 L 15 12 L 6 18 Z";
+                                            stroke: Palette.ink; stroke-width: 2.2px;
+                                            stroke-line-cap: round; stroke-line-join: round;
+                                            fill: Palette.ink;
+                                        }
+                                        mnext := TouchArea { clicked => { root.media-control("next"); } }
+                                    }
                                 }
                             }
                         }
@@ -997,15 +1141,15 @@ export component DashboardWindow inherits Window {
 
                         // LIVE VEHICLE STATUS CARD (Fuel + Range + Battery + Engine Temp)
                         Rectangle {
-                            height: 148px;
+                            height: 136px;
                             border-radius: 18px;
                             background: Palette.surface;
                             border-width: 1px;
                             border-color: root.obd-dpf-regen ? Palette.amber : Palette.border;
 
                             VerticalLayout {
-                                padding: 14px;
-                                spacing: 8px;
+                                padding: 12px;
+                                spacing: 7px;
                                 alignment: space-between;
 
                                 HorizontalLayout {
@@ -1122,13 +1266,13 @@ export component DashboardWindow inherits Window {
                                 HorizontalLayout {
                                     alignment: space-between;
                                     Text {
-                                        text: root.perf-trip-active ? "● TRAJET EN COURS" : "TRAJET & ÉCO";
+                                        text: root.perf-trip-active ? "● TRAJET EN COURS" : "TRAJET & COÛT";
                                         font-size: 11px;
                                         font-weight: 700;
                                         color: root.perf-trip-active ? Palette.accent : Palette.muted;
                                     }
                                     Text {
-                                        text: "Éco " + root.perf-eco-score;
+                                        text: root.perf-avg-l100 + " · " + root.fuel-price-label;
                                         font-size: 11px;
                                         font-weight: 700;
                                         color: Palette.blue;
@@ -1140,16 +1284,16 @@ export component DashboardWindow inherits Window {
                                     alignment: space-between;
 
                                     VerticalLayout {
-                                        Text { text: root.perf-trip-dist; font-size: 22px; font-weight: 700; color: Palette.ink; }
+                                        Text { text: root.perf-trip-dist; font-size: 21px; font-weight: 700; color: Palette.ink; }
                                         Text { text: "Distance"; font-size: 10px; color: Palette.muted; }
                                     }
                                     VerticalLayout {
-                                        Text { text: root.perf-trip-dur; font-size: 22px; font-weight: 700; color: Palette.ink; }
+                                        Text { text: root.perf-trip-dur; font-size: 21px; font-weight: 700; color: Palette.ink; }
                                         Text { text: "Durée"; font-size: 10px; color: Palette.muted; }
                                     }
                                     VerticalLayout {
-                                        Text { text: root.perf-avg-l100; font-size: 20px; font-weight: 700; color: Palette.accent; horizontal-alignment: right; }
-                                        Text { text: "Moyenne"; font-size: 10px; color: Palette.muted; horizontal-alignment: right; }
+                                        Text { text: root.perf-trip-cost-eur; font-size: 21px; font-weight: 700; color: Palette.accent; horizontal-alignment: right; }
+                                        Text { text: "Coût trajet"; font-size: 10px; color: Palette.muted; horizontal-alignment: right; }
                                     }
                                 }
                             }
@@ -1162,22 +1306,59 @@ export component DashboardWindow inherits Window {
                             }
                         }
 
-                        // QUICK SHORTCUTS ROW (Perf Corsa + Test Flash Alerte)
+                        // COCKPIT PERF + DOMOTIQUE PORTAIL / GARAGE SHORTCUTS
                         HorizontalLayout {
                             vertical-stretch: 1;
-                            spacing: 10px;
+                            min-height: 44px;
+                            spacing: 8px;
 
                             Rectangle {
                                 horizontal-stretch: 1;
                                 border-radius: 14px;
-                                background: p_go.pressed ? #54101f : @linear-gradient(120deg, #330914 0%, #19070d 100%);
+                                background: root.cockpit-theme == "quadrifoglio"
+                                    ? (p_go.pressed ? #065f46 : @linear-gradient(120deg, #064e3b 0%, #051c14 100%))
+                                    : root.cockpit-theme == "minimal"
+                                        ? (p_go.pressed ? #0c4a6e : @linear-gradient(120deg, #0b243b 0%, #040b14 100%))
+                                        : (p_go.pressed ? #54101f : @linear-gradient(120deg, #3b0a17 0%, #19070d 100%));
                                 border-width: 1px;
-                                border-color: #781c33;
+                                border-color: root.cockpit-theme == "quadrifoglio" ? #10b981
+                                    : root.cockpit-theme == "minimal" ? #38bdf8
+                                    : #781c33;
 
                                 HorizontalLayout {
-                                    padding-left: 14px; padding-right: 14px; alignment: space-between;
-                                    Text { text: "🏁 Cockpit Perf"; font-size: 14px; font-weight: 700; color: #ff4d6a; vertical-alignment: center; }
-                                    Text { text: "›"; font-size: 18px; font-weight: 700; color: #ff4d6a; vertical-alignment: center; }
+                                    padding-left: 13px; padding-right: 12px; alignment: space-between;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Rectangle {
+                                            width: 9px; height: 9px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 4.5px;
+                                            background: root.cockpit-theme == "quadrifoglio" ? #34d399
+                                                : root.cockpit-theme == "minimal" ? #38bdf8
+                                                : #ff4d6a;
+                                        }
+                                        Text {
+                                            text: root.cockpit-theme == "quadrifoglio"
+                                                ? (root.home-action-visible ? "Alfa Quadrifoglio" : "Cockpit Alfa Quadrifoglio")
+                                                : root.cockpit-theme == "minimal"
+                                                    ? (root.home-action-visible ? "Autoroute Nuit" : "Cockpit Autoroute Nuit")
+                                                    : (root.home-action-visible ? "Cockpit Perf" : "Ouvrir le Cockpit Perf");
+                                            font-size: 14px; font-weight: 700;
+                                            color: root.cockpit-theme == "quadrifoglio" ? #34d399
+                                                : root.cockpit-theme == "minimal" ? #7dd3fc
+                                                : #ff4d6a;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    Text {
+                                        text: "›"; font-size: 20px; font-weight: 700;
+                                        color: root.cockpit-theme == "quadrifoglio" ? #34d399
+                                            : root.cockpit-theme == "minimal" ? #7dd3fc
+                                            : #ff4d6a;
+                                        vertical-alignment: center;
+                                    }
                                 }
                                 p_go := TouchArea {
                                     clicked => {
@@ -1187,47 +1368,74 @@ export component DashboardWindow inherits Window {
                                 }
                             }
 
-                            Rectangle {
-                                width: 132px;
+                            if root.home-action-visible: Rectangle {
+                                width: 118px;
                                 border-radius: 14px;
-                                background: fl_go.pressed ? Palette.amber-bg : Palette.surface;
+                                background: home_act_ta.pressed ? #0e7490 : @linear-gradient(120deg, #0b3a4d 0%, #071e2b 100%);
                                 border-width: 1px;
-                                border-color: Palette.border;
+                                border-color: #22d3ee;
 
-                                Text {
-                                    text: "⚡ Test Alerte";
-                                    font-size: 13px;
-                                    font-weight: 700;
-                                    color: Palette.amber;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
+                                HorizontalLayout {
+                                    padding-left: 10px; padding-right: 10px;
+                                    spacing: 6px;
+                                    alignment: center;
+
+                                    Path {
+                                        width: 15px; height: 15px;
+                                        y: (parent.height - self.height) / 2;
+                                        viewbox-width: 24; viewbox-height: 24;
+                                        stroke: #67e8f9;
+                                        stroke-width: 2.2px;
+                                        fill: transparent;
+                                        commands: "M3 10.5 L12 3 L21 10.5 M5 9.5 V20 H19 V9.5 M9 20 V14 H15 V20";
+                                    }
+                                    Text {
+                                        text: root.home-action-label;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        color: #cffafe;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
                                 }
-                                fl_go := TouchArea { clicked => { root.test-alert-flash(); } }
+                                home_act_ta := TouchArea {
+                                    clicked => { root.trigger-home-action(); }
+                                }
                             }
                         }
                     }
                 }
 
-                // BOTTOM NOTICE / WEB BAR
+                // BOTTOM NOTICE / PHONE APP REMINDER / WEB BAR
                 Rectangle {
                     height: 30px;
                     border-radius: 9px;
-                    background: root.notice != "" ? Palette.accent-bg : Palette.surface;
+                    background: root.notice != ""
+                        ? Palette.accent-bg
+                        : (!root.phone-app-connected ? #2a1d06 : Palette.surface);
                     border-width: 1px;
-                    border-color: root.notice != "" ? Palette.accent-border : Palette.border;
+                    border-color: root.notice != ""
+                        ? Palette.accent-border
+                        : (!root.phone-app-connected ? #f59e0b : Palette.border);
 
                     HorizontalLayout {
                         padding-left: 12px; padding-right: 12px; alignment: space-between;
                         Text {
-                            text: root.notice != "" ? root.notice : "Portail web : http://" + root.web-url + "  ·  Simulateur : /sim";
+                            text: root.notice != ""
+                                ? root.notice
+                                : (!root.phone-app-connected
+                                    ? "Ouvrez l'app CarFluxoid avant de partir (météo, portail & synchro)"
+                                    : "Portail web : http://" + root.web-url);
                             font-size: 12px;
-                            font-weight: root.notice != "" ? 600 : 400;
-                            color: root.notice != "" ? Palette.accent : Palette.muted;
+                            font-weight: (root.notice != "" || !root.phone-app-connected) ? 600 : 400;
+                            color: root.notice != ""
+                                ? Palette.accent
+                                : (!root.phone-app-connected ? #fcd34d : Palette.muted);
                             vertical-alignment: center;
                             overflow: elide;
                         }
                         Text {
-                            text: "GPS : " + root.gps-status;
+                            text: root.cpu-temp;
                             font-size: 11px;
                             font-weight: 600;
                             color: Palette.subtle;
@@ -1242,12 +1450,12 @@ export component DashboardWindow inherits Window {
             // =================================================================
             if root.active-page == "settings": VerticalLayout {
                 vertical-stretch: 1;
-                spacing: 10px;
+                spacing: 7px;
 
                 // Row 1: Auto-start toggle
                 Rectangle {
-                    height: 60px;
-                    border-radius: 14px;
+                    height: 50px;
+                    border-radius: 13px;
                     background: Palette.surface;
                     border-width: 1px;
                     border-color: Palette.border;
@@ -1259,23 +1467,23 @@ export component DashboardWindow inherits Window {
 
                         VerticalLayout {
                             alignment: center;
-                            spacing: 2px;
-                            Text { text: "Démarrage automatique CarPlay"; font-size: 15px; font-weight: 700; color: Palette.ink; }
-                            Text { text: "Lance CarPlay 2 s après la connexion autoradio"; font-size: 12px; color: Palette.muted; }
+                            spacing: 1px;
+                            Text { text: "Démarrage automatique CarPlay"; font-size: 14px; font-weight: 700; color: Palette.ink; }
+                            Text { text: "Lance CarPlay 2 s après la connexion autoradio"; font-size: 11px; color: Palette.muted; }
                         }
 
                         ToggleSwitch {
-                            y: 13px;
+                            y: 8px;
                             checked: root.auto-start;
                             toggled => { root.toggle-auto-start(); }
                         }
                     }
                 }
 
-                // Row 2: Sidebar position
+                // Row 2: Ambiance Cockpit (Corsa / Alfa Quadrifoglio / Autoroute Nuit)
                 Rectangle {
-                    height: 60px;
-                    border-radius: 14px;
+                    height: 50px;
+                    border-radius: 13px;
                     background: Palette.surface;
                     border-width: 1px;
                     border-color: Palette.border;
@@ -1285,31 +1493,31 @@ export component DashboardWindow inherits Window {
                         padding-right: 12px;
                         alignment: space-between;
 
-                        Text { text: "Barre CarPlay"; font-size: 15px; font-weight: 700; color: Palette.ink; vertical-alignment: center; }
+                        Text { text: "Ambiance Cockpit"; font-size: 14px; font-weight: 700; color: Palette.ink; vertical-alignment: center; }
 
                         Rectangle {
-                            height: 44px;
-                            y: 8px;
-                            border-radius: 11px;
+                            height: 40px;
+                            y: 5px;
+                            border-radius: 10px;
                             background: Palette.bg-deep;
                             border-width: 1px;
                             border-color: Palette.border;
 
                             HorizontalLayout {
-                                padding: 4px;
+                                padding: 3px;
                                 spacing: 4px;
-                                SegmentOption { label: "Gauche"; min-width: 82px; selected: root.sidebar == "left"; clicked => { root.set-sidebar("left"); } }
-                                SegmentOption { label: "Droite"; min-width: 82px; selected: root.sidebar == "right"; clicked => { root.set-sidebar("right"); } }
-                                SegmentOption { label: "Bas"; min-width: 72px; selected: root.sidebar == "bottom"; clicked => { root.set-sidebar("bottom"); } }
+                                SegmentOption { height: 32px; label: "Corsa"; min-width: 80px; selected: root.cockpit-theme == "corsa"; clicked => { root.set-cockpit-theme("corsa"); } }
+                                SegmentOption { height: 32px; label: "Alfa"; min-width: 80px; selected: root.cockpit-theme == "quadrifoglio"; clicked => { root.set-cockpit-theme("quadrifoglio"); } }
+                                SegmentOption { height: 32px; label: "Nuit"; min-width: 72px; selected: root.cockpit-theme == "minimal"; clicked => { root.set-cockpit-theme("minimal"); } }
                             }
                         }
                     }
                 }
 
-                // Row 3: Theme
+                // Row 3: Sidebar position
                 Rectangle {
-                    height: 60px;
-                    border-radius: 14px;
+                    height: 50px;
+                    border-radius: 13px;
                     background: Palette.surface;
                     border-width: 1px;
                     border-color: Palette.border;
@@ -1319,31 +1527,31 @@ export component DashboardWindow inherits Window {
                         padding-right: 12px;
                         alignment: space-between;
 
-                        Text { text: "Apparence"; font-size: 15px; font-weight: 700; color: Palette.ink; vertical-alignment: center; }
+                        Text { text: "Barre CarPlay"; font-size: 14px; font-weight: 700; color: Palette.ink; vertical-alignment: center; }
 
                         Rectangle {
-                            height: 44px;
-                            y: 8px;
-                            border-radius: 11px;
+                            height: 40px;
+                            y: 5px;
+                            border-radius: 10px;
                             background: Palette.bg-deep;
                             border-width: 1px;
                             border-color: Palette.border;
 
                             HorizontalLayout {
-                                padding: 4px;
+                                padding: 3px;
                                 spacing: 4px;
-                                SegmentOption { label: "Auto"; min-width: 78px; selected: root.theme == "auto"; clicked => { root.set-theme("auto"); } }
-                                SegmentOption { label: "Jour"; min-width: 78px; selected: root.theme == "day"; clicked => { root.set-theme("day"); } }
-                                SegmentOption { label: "Nuit"; min-width: 78px; selected: root.theme == "night"; clicked => { root.set-theme("night"); } }
+                                SegmentOption { height: 32px; label: "Gauche"; min-width: 80px; selected: root.sidebar == "left"; clicked => { root.set-sidebar("left"); } }
+                                SegmentOption { height: 32px; label: "Droite"; min-width: 80px; selected: root.sidebar == "right"; clicked => { root.set-sidebar("right"); } }
+                                SegmentOption { height: 32px; label: "Bas"; min-width: 72px; selected: root.sidebar == "bottom"; clicked => { root.set-sidebar("bottom"); } }
                             }
                         }
                     }
                 }
 
-                // Row 4: FPS
+                // Row 4: Theme
                 Rectangle {
-                    height: 60px;
-                    border-radius: 14px;
+                    height: 50px;
+                    border-radius: 13px;
                     background: Palette.surface;
                     border-width: 1px;
                     border-color: Palette.border;
@@ -1353,32 +1561,31 @@ export component DashboardWindow inherits Window {
                         padding-right: 12px;
                         alignment: space-between;
 
-                        Text { text: "Images / seconde"; font-size: 15px; font-weight: 700; color: Palette.ink; vertical-alignment: center; }
+                        Text { text: "Apparence"; font-size: 14px; font-weight: 700; color: Palette.ink; vertical-alignment: center; }
 
                         Rectangle {
-                            height: 44px;
-                            y: 8px;
-                            border-radius: 11px;
+                            height: 40px;
+                            y: 5px;
+                            border-radius: 10px;
                             background: Palette.bg-deep;
                             border-width: 1px;
                             border-color: Palette.border;
 
                             HorizontalLayout {
-                                padding: 4px;
+                                padding: 3px;
                                 spacing: 4px;
-                                SegmentOption { label: "10"; min-width: 56px; selected: root.fps == "10"; clicked => { root.set-fps("10"); } }
-                                SegmentOption { label: "15"; min-width: 56px; selected: root.fps == "15"; clicked => { root.set-fps("15"); } }
-                                SegmentOption { label: "20"; min-width: 56px; selected: root.fps == "20"; clicked => { root.set-fps("20"); } }
-                                SegmentOption { label: "30"; min-width: 56px; selected: root.fps == "30"; clicked => { root.set-fps("30"); } }
+                                SegmentOption { height: 32px; label: "Auto"; min-width: 78px; selected: root.theme == "auto"; clicked => { root.set-theme("auto"); } }
+                                SegmentOption { height: 32px; label: "Jour"; min-width: 78px; selected: root.theme == "day"; clicked => { root.set-theme("day"); } }
+                                SegmentOption { height: 32px; label: "Nuit"; min-width: 78px; selected: root.theme == "night"; clicked => { root.set-theme("night"); } }
                             }
                         }
                     }
                 }
 
-                // Row 5: Scale + Apply/Restart
+                // Row 5: FPS
                 Rectangle {
-                    height: 60px;
-                    border-radius: 14px;
+                    height: 50px;
+                    border-radius: 13px;
                     background: Palette.surface;
                     border-width: 1px;
                     border-color: Palette.border;
@@ -1388,23 +1595,58 @@ export component DashboardWindow inherits Window {
                         padding-right: 12px;
                         alignment: space-between;
 
-                        Text { text: "Échelle CarPlay"; font-size: 15px; font-weight: 700; color: Palette.ink; vertical-alignment: center; }
+                        Text { text: "Images / seconde"; font-size: 14px; font-weight: 700; color: Palette.ink; vertical-alignment: center; }
 
                         Rectangle {
-                            height: 44px;
-                            y: 8px;
-                            border-radius: 11px;
+                            height: 40px;
+                            y: 5px;
+                            border-radius: 10px;
                             background: Palette.bg-deep;
                             border-width: 1px;
                             border-color: Palette.border;
 
                             HorizontalLayout {
-                                padding: 4px;
+                                padding: 3px;
                                 spacing: 4px;
-                                SegmentOption { label: "75%"; min-width: 54px; selected: root.scale-percent == "75"; clicked => { root.set-scale("75"); } }
-                                SegmentOption { label: "85%"; min-width: 54px; selected: root.scale-percent == "85"; clicked => { root.set-scale("85"); } }
-                                SegmentOption { label: "100%"; min-width: 58px; selected: root.scale-percent == "100"; clicked => { root.set-scale("100"); } }
-                                SegmentOption { label: "115%"; min-width: 58px; selected: root.scale-percent == "115"; clicked => { root.set-scale("115"); } }
+                                SegmentOption { height: 32px; label: "10"; min-width: 56px; selected: root.fps == "10"; clicked => { root.set-fps("10"); } }
+                                SegmentOption { height: 32px; label: "15"; min-width: 56px; selected: root.fps == "15"; clicked => { root.set-fps("15"); } }
+                                SegmentOption { height: 32px; label: "20"; min-width: 56px; selected: root.fps == "20"; clicked => { root.set-fps("20"); } }
+                                SegmentOption { height: 32px; label: "30"; min-width: 56px; selected: root.fps == "30"; clicked => { root.set-fps("30"); } }
+                            }
+                        }
+                    }
+                }
+
+                // Row 6: Scale + Apply/Restart
+                Rectangle {
+                    height: 50px;
+                    border-radius: 13px;
+                    background: Palette.surface;
+                    border-width: 1px;
+                    border-color: Palette.border;
+
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 12px;
+                        alignment: space-between;
+
+                        Text { text: "Échelle CarPlay"; font-size: 14px; font-weight: 700; color: Palette.ink; vertical-alignment: center; }
+
+                        Rectangle {
+                            height: 40px;
+                            y: 5px;
+                            border-radius: 10px;
+                            background: Palette.bg-deep;
+                            border-width: 1px;
+                            border-color: Palette.border;
+
+                            HorizontalLayout {
+                                padding: 3px;
+                                spacing: 4px;
+                                SegmentOption { height: 32px; label: "75%"; min-width: 54px; selected: root.scale-percent == "75"; clicked => { root.set-scale("75"); } }
+                                SegmentOption { height: 32px; label: "85%"; min-width: 54px; selected: root.scale-percent == "85"; clicked => { root.set-scale("85"); } }
+                                SegmentOption { height: 32px; label: "100%"; min-width: 58px; selected: root.scale-percent == "100"; clicked => { root.set-scale("100"); } }
+                                SegmentOption { height: 32px; label: "115%"; min-width: 58px; selected: root.scale-percent == "115"; clicked => { root.set-scale("115"); } }
                             }
                         }
                     }
@@ -1412,7 +1654,7 @@ export component DashboardWindow inherits Window {
 
                 // Footer action row
                 HorizontalLayout {
-                    height: 46px;
+                    height: 40px;
                     spacing: 12px;
                     alignment: space-between;
 
@@ -1454,49 +1696,73 @@ export component DashboardWindow inherits Window {
                 vertical-stretch: 1;
                 border-radius: 16px;
                 background: root.perf-tab == "corsa"
-                    ? @linear-gradient(148deg, #090407 0%, #16060b 46%, #2b0711 100%)
+                    ? (root.cockpit-theme == "quadrifoglio"
+                        ? @linear-gradient(148deg, #040d09 0%, #071e15 48%, #0a3323 100%)
+                        : root.cockpit-theme == "minimal"
+                            ? @linear-gradient(148deg, #020408 0%, #050b14 60%, #081322 100%)
+                            : @linear-gradient(148deg, #090407 0%, #16060b 46%, #2b0711 100%))
                     : root.perf-tab == "voyage"
                         ? @linear-gradient(148deg, #060d12 0%, #091a1f 55%, #0a2526 100%)
                         : @linear-gradient(148deg, #080d16 0%, #0d1729 55%, #111f38 100%);
                 border-width: 1.5px;
                 border-color: root.perf-tab == "corsa"
-                    ? (root.perf-shift-urgent ? #ff1e3c : #5a1828)
+                    ? (root.perf-cold-engine ? #38bdf8
+                        : root.perf-shift-urgent ? #ff1e3c
+                        : root.cockpit-theme == "quadrifoglio" ? #10b981
+                        : root.cockpit-theme == "minimal" ? #1e3a5f
+                        : #5a1828)
                     : root.perf-tab == "voyage" ? #1c5e5c
                     : #274066;
                 clip: true;
 
-                // Top glowing accent stripe matching active sub-mode
+                // Top glowing accent stripe matching active theme / cold-engine halo
                 Rectangle {
                     x: 0; y: 0; width: parent.width; height: 3px;
                     background: root.perf-tab == "corsa"
-                        ? @linear-gradient(90deg, transparent 0%, #ff1e3c 30%, #ff6b2b 70%, transparent 100%)
+                        ? (root.perf-cold-engine
+                            ? @linear-gradient(90deg, transparent 0%, #38bdf8 30%, #7dd3fc 70%, transparent 100%)
+                            : root.cockpit-theme == "quadrifoglio"
+                                ? @linear-gradient(90deg, transparent 0%, #10b981 30%, #fbbf24 70%, transparent 100%)
+                                : root.cockpit-theme == "minimal"
+                                    ? @linear-gradient(90deg, transparent 0%, #38bdf8 50%, transparent 100%)
+                                    : @linear-gradient(90deg, transparent 0%, #ff1e3c 30%, #ff6b2b 70%, transparent 100%))
                         : root.perf-tab == "voyage"
                             ? @linear-gradient(90deg, transparent 0%, #14d4b4 50%, transparent 100%)
                             : @linear-gradient(90deg, transparent 0%, #38bdf8 50%, transparent 100%);
                 }
 
                 VerticalLayout {
-                    padding: 10px;
-                    spacing: 8px;
+                    padding: 8px;
+                    spacing: 5px;
 
-                    // 3-VIEW MODE SWITCHER BAR (CORSA | VOYAGE | SANTÉ & DIAG)
+                    // 3-VIEW MODE SWITCHER BAR + 1-TAP COCKPIT THEME PILL
                     HorizontalLayout {
-                        height: 30px;
+                        height: 28px;
                         spacing: 6px;
 
                         Rectangle {
                             horizontal-stretch: 1;
-                            border-radius: 9px;
+                            border-radius: 8px;
                             background: root.perf-tab == "corsa"
-                                ? @linear-gradient(90deg, #8c1229 0%, #d91c3c 100%)
-                                : #180c12;
+                                ? (root.cockpit-theme == "quadrifoglio"
+                                    ? @linear-gradient(90deg, #065f46 0%, #10b981 100%)
+                                    : root.cockpit-theme == "minimal"
+                                        ? @linear-gradient(90deg, #0c4a6e 0%, #0284c7 100%)
+                                        : @linear-gradient(90deg, #8c1229 0%, #d91c3c 100%))
+                                : #141016;
                             border-width: 1px;
-                            border-color: root.perf-tab == "corsa" ? #ff3b5c : #3b1c26;
+                            border-color: root.perf-tab == "corsa"
+                                ? (root.cockpit-theme == "quadrifoglio" ? #34d399
+                                    : root.cockpit-theme == "minimal" ? #38bdf8
+                                    : #ff3b5c)
+                                : #2e2433;
 
                             Text {
-                                text: "🏁 CORSA";
-                                font-size: 12px; font-weight: 700;
-                                color: root.perf-tab == "corsa" ? #ffffff : #b57b8a;
+                                text: root.cockpit-theme == "quadrifoglio" ? "QUADRIFOGLIO"
+                                    : root.cockpit-theme == "minimal" ? "AUTOROUTE NUIT"
+                                    : "CORSA";
+                                font-size: 11px; font-weight: 700;
+                                color: root.perf-tab == "corsa" ? #ffffff : #9aa8bd;
                                 horizontal-alignment: center; vertical-alignment: center;
                             }
                             TouchArea { clicked => { root.set-perf-tab("corsa"); } }
@@ -1504,7 +1770,7 @@ export component DashboardWindow inherits Window {
 
                         Rectangle {
                             horizontal-stretch: 1;
-                            border-radius: 9px;
+                            border-radius: 8px;
                             background: root.perf-tab == "voyage"
                                 ? @linear-gradient(90deg, #0d6e66 0%, #14b8a6 100%)
                                 : #0d1921;
@@ -1512,8 +1778,8 @@ export component DashboardWindow inherits Window {
                             border-color: root.perf-tab == "voyage" ? #2dd4bf : #223b47;
 
                             Text {
-                                text: "🌿 VOYAGE & ÉCO";
-                                font-size: 12px; font-weight: 700;
+                                text: "VOYAGE & ÉCO";
+                                font-size: 11px; font-weight: 700;
                                 color: root.perf-tab == "voyage" ? #041d1c : #82b0b5;
                                 horizontal-alignment: center; vertical-alignment: center;
                             }
@@ -1522,7 +1788,7 @@ export component DashboardWindow inherits Window {
 
                         Rectangle {
                             horizontal-stretch: 1;
-                            border-radius: 9px;
+                            border-radius: 8px;
                             background: root.perf-tab == "sante"
                                 ? @linear-gradient(90deg, #0369a1 0%, #38bdf8 100%)
                                 : #0f1726;
@@ -1530,97 +1796,182 @@ export component DashboardWindow inherits Window {
                             border-color: root.perf-tab == "sante" ? #7dd3fc : #253652;
 
                             Text {
-                                text: root.perf-dtc-count > 0 ? "🔧 SANTÉ · " + root.perf-dtc-count + " DTC" : "🔧 SANTÉ & DIAG";
-                                font-size: 12px; font-weight: 700;
+                                text: root.perf-dtc-count > 0 ? "SANTÉ · " + root.perf-dtc-count + " DTC" : "SANTÉ & DIAG";
+                                font-size: 11px; font-weight: 700;
                                 color: root.perf-tab == "sante" ? #041524 : (root.perf-dtc-count > 0 ? #f87171 : #8fa8cc);
                                 horizontal-alignment: center; vertical-alignment: center;
                             }
                             TouchArea { clicked => { root.set-perf-tab("sante"); } }
                         }
+
+                        // 1-Tap Quick Cockpit Theme Cycle Button
+                        Rectangle {
+                            width: 78px;
+                            border-radius: 8px;
+                            background: th_ta.pressed ? #263449 : #111a2b;
+                            border-width: 1px;
+                            border-color: root.cockpit-theme == "quadrifoglio" ? #10b981
+                                : root.cockpit-theme == "minimal" ? #38bdf8
+                                : #ff3b5c;
+
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 6px;
+                                Rectangle {
+                                    width: 7px; height: 7px; y: 10px; border-radius: 3.5px;
+                                    background: root.cockpit-theme == "quadrifoglio" ? #10b981
+                                        : root.cockpit-theme == "minimal" ? #38bdf8
+                                        : #ff3b5c;
+                                }
+                                Text {
+                                    text: root.cockpit-theme == "quadrifoglio" ? "Alfa"
+                                        : root.cockpit-theme == "minimal" ? "Nuit"
+                                        : "Corsa";
+                                    font-size: 11px; font-weight: 700;
+                                    color: #e2e8f0;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            th_ta := TouchArea { clicked => { root.cycle-cockpit-theme(); } }
+                        }
+                    }
+
+                    // COLD ENGINE BLUE HALO GUARD (< 75 °C)
+                    if root.perf-cold-engine && root.perf-tab == "corsa": Rectangle {
+                        height: 21px;
+                        border-radius: 6px;
+                        background: @linear-gradient(90deg, #082f49 0%, #0369a1 50%, #082f49 100%);
+                        border-width: 1px;
+                        border-color: #38bdf8;
+
+                        Text {
+                            text: "MOTEUR FROID (" + root.obd-coolant + ") · MÉNAGEZ LE TURBO (REPÈRE 2 200 TR/MIN)";
+                            font-size: 10px; font-weight: 700; color: #e0f2fe;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
+
+                    if root.perf-turbo-cooldown-state != "": Rectangle {
+                        height: 24px;
+                        border-radius: 7px;
+                        background: root.perf-turbo-cooldown-state == "cool"
+                            ? @linear-gradient(90deg, #064e3b 0%, #047857 50%, #064e3b 100%)
+                            : @linear-gradient(90deg, #451018 0%, #9a3412 50%, #451018 100%);
+                        border-width: 1.5px;
+                        border-color: root.perf-turbo-cooldown-state == "cool" ? #34d399 : #fb923c;
+
+                        Text {
+                            text: root.perf-turbo-cooldown-text;
+                            font-size: 11px; font-weight: 700;
+                            color: root.perf-turbo-cooldown-state == "cool" ? #ecfdf5 : #fef08a;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
                     }
 
                     if root.obd-dpf-regen: Rectangle {
-                        height: 26px;
-                        border-radius: 8px;
+                        height: 22px;
+                        border-radius: 7px;
                         background: @linear-gradient(90deg, #451018 0%, #7c1d1d 50%, #451018 100%);
                         border-width: 1px;
                         border-color: #ff6b2b;
 
                         Text {
-                            text: "🔥 RÉGÉNÉRATION FAP EN COURS — NE COUPEZ PAS LE MOTEUR";
-                            font-size: 11px; font-weight: 700; color: #fde047;
+                            text: "RÉGÉNÉRATION FAP EN COURS — NE COUPEZ PAS LE MOTEUR";
+                            font-size: 10px; font-weight: 700; color: #fde047;
                             horizontal-alignment: center; vertical-alignment: center;
                         }
                     }
 
-                    // ---- VUE 1: CORSA (Crimson Racing Cluster) ----
+                    // ---- VUE 1: CORSA / QUADRIFOGLIO / AUTOROUTE NUIT ----
                     if root.perf-tab == "corsa": VerticalLayout {
                         vertical-stretch: 1;
-                        spacing: 8px;
+                        spacing: 5px;
+
                     // ---------------------------------------------------------
-                    // TOP F1 20-LED SHIFT-LIGHT STRIP + BOLD DIGITAL RPM
+                    // TOP F1 12-LED ADAPTIVE SHIFT-LIGHT STRIP + DIGITAL RPM
+                    // (Ice-blue turbo guard when cold; F1 Green->Amber->Red when warm)
                     // ---------------------------------------------------------
                     Rectangle {
-                        height: 60px;
-                        border-radius: 12px;
-                        background: @linear-gradient(180deg, #1a0911 0%, #0b060a 100%);
-                        border-width: 1px;
-                        border-color: root.perf-shift-urgent ? #ff1e3c : #541827;
+                        height: 40px;
+                        border-radius: 10px;
+                        background: root.perf-cold-engine
+                            ? @linear-gradient(180deg, #0b243b 0%, #061321 100%)
+                            : root.cockpit-theme == "quadrifoglio"
+                                ? @linear-gradient(180deg, #082419 0%, #04120c 100%)
+                                : root.cockpit-theme == "minimal"
+                                    ? @linear-gradient(180deg, #08121f 0%, #03070e 100%)
+                                    : @linear-gradient(180deg, #1a0911 0%, #0b060a 100%);
+                        border-width: 1.5px;
+                        border-color: root.perf-cold-engine ? #38bdf8
+                            : root.perf-shift-urgent ? #ff1e3c
+                            : root.cockpit-theme == "quadrifoglio" ? #10b981
+                            : root.cockpit-theme == "minimal" ? #1e3a5f
+                            : #541827;
 
                         HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            spacing: 14px;
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 12px;
 
-                            // Big 20-LED F1 Shift-Light Bar (full stretch width)
+                            // 12 Bold F1 Shift-Light LEDs
                             Rectangle {
                                 horizontal-stretch: 1;
-                                height: 60px;
+                                height: 40px;
 
                                 HorizontalLayout {
                                     x: 0;
-                                    y: 15px;
+                                    y: 9px;
                                     width: parent.width;
-                                    height: 30px;
-                                    spacing: 4px;
+                                    height: 22px;
+                                    spacing: 5px;
 
-                                    for led-idx in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]: Rectangle {
+                                    for led-idx in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]: Rectangle {
                                         horizontal-stretch: 1;
-                                        height: 30px;
+                                        height: 22px;
                                         border-radius: 5px;
-                                        property <float> thr: (led-idx + 0.5) / 20.0;
-                                        property <bool> lit: root.perf-rpm-ratio >= self.thr;
-                                        background: !self.lit ? #1d0e15
-                                            : led-idx >= 15 ? #ff1e3c
-                                            : led-idx >= 10 ? #ff5526
-                                            : led-idx >= 5 ? #f59e0b
-                                            : #22c55e;
+                                        property <bool> lit: root.perf-shift-led-level > led-idx;
+                                        background: !self.lit
+                                            ? (root.perf-cold-engine ? #0c1f33
+                                                : root.cockpit-theme == "quadrifoglio" ? #0c261c
+                                                : root.cockpit-theme == "minimal" ? #0b1626
+                                                : #1d0e15)
+                                            : root.perf-cold-engine
+                                                ? (led-idx >= 10 ? #ff1e3c : led-idx >= 7 ? #f59e0b : #38bdf8)
+                                                : (led-idx >= 8 ? #ff1e3c : led-idx >= 4 ? #f59e0b : #22c55e);
                                         border-width: self.lit ? 0px : 1px;
-                                        border-color: #3a1724;
+                                        border-color: root.perf-cold-engine ? #1e4b70
+                                            : root.cockpit-theme == "quadrifoglio" ? #164733
+                                            : root.cockpit-theme == "minimal" ? #172b45
+                                            : #3a1724;
                                     }
                                 }
                             }
 
                             // Digital RPM Readout on right
                             VerticalLayout {
-                                width: 124px;
+                                width: 112px;
                                 alignment: center;
                                 spacing: 0px;
 
                                 Text {
                                     text: root.perf-rpm-num;
-                                    font-size: 30px;
+                                    font-size: 22px;
                                     font-weight: 700;
-                                    color: root.perf-rpm-ratio >= 0.80 ? #ff2a4b
-                                        : root.perf-rpm-ratio >= 0.60 ? #ff7b29
+                                    color: root.perf-cold-engine ? #7dd3fc
+                                        : root.perf-shift-led-level >= 9 ? #ff2a4b
+                                        : root.perf-shift-led-level >= 5 ? #fbbf24
                                         : #ffffff;
                                     horizontal-alignment: right;
                                 }
                                 Text {
-                                    text: root.perf-fuel-type == "diesel" ? "TR/MIN · DIESEL" : "TR/MIN · ESSENCE";
-                                    font-size: 9px;
+                                    text: root.perf-cold-engine ? "FROID · MAX 2200"
+                                        : (root.perf-fuel-type == "diesel" ? "TR/MIN · DIESEL" : "TR/MIN · ESSENCE");
+                                    font-size: 8px;
                                     font-weight: 700;
-                                    color: #b86c80;
+                                    color: root.perf-cold-engine ? #38bdf8
+                                        : root.cockpit-theme == "quadrifoglio" ? #6ee7b7
+                                        : root.cockpit-theme == "minimal" ? #7dd3fc
+                                        : #b86c80;
                                     horizontal-alignment: right;
                                 }
                             }
@@ -1628,21 +1979,142 @@ export component DashboardWindow inherits Window {
                     }
 
                     // ---------------------------------------------------------
-                    // MAIN 3-COLUMN RACING STAGE: G-FORCE | HERO GEAR/SPEED | CHRONOS
+                    // AUTOROUTE NUIT (MINIMALIST OLED MODE — zero clutter at night!)
                     // ---------------------------------------------------------
-                    HorizontalLayout {
+                    if root.cockpit-theme == "minimal": VerticalLayout {
+                        vertical-stretch: 1;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            vertical-stretch: 1;
+                            spacing: 14px;
+
+                            // Left: Clean Gear Box
+                            Rectangle {
+                                width: 150px;
+                                border-radius: 16px;
+                                background: #050c17;
+                                border-width: 1.5px;
+                                border-color: root.perf-shift-urgent ? #ff1e3c : #1e3a5f;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    alignment: space-between;
+                                    Text { text: "RAPPORT"; font-size: 11px; font-weight: 700; color: #64748b; horizontal-alignment: center; }
+                                    Text {
+                                        text: root.obd-gear;
+                                        font-size: 74px; font-weight: 700;
+                                        color: root.perf-shift-urgent ? #ff3355 : #38bdf8;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.perf-shift-reason != "" ? root.perf-shift-reason : "NUIT";
+                                        font-size: 11px; font-weight: 700; color: #7dd3fc; horizontal-alignment: center;
+                                    }
+                                }
+                            }
+
+                            // Center: Giant Serene OLED Speedometer
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                border-radius: 16px;
+                                background: @radial-gradient(circle, #0b1b30 0%, #040912 65%, #020408 100%);
+                                border-width: 1.5px;
+                                border-color: #1e3a5f;
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    alignment: center;
+                                    spacing: 4px;
+
+                                    Text {
+                                        text: root.perf-speed-num;
+                                        font-size: 86px;
+                                        font-weight: 700;
+                                        color: #f8fafc;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: "km/h";
+                                        font-size: 16px;
+                                        font-weight: 600;
+                                        color: #64748b;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+
+                            // Right: Clean Boost + Power + Torque
+                            Rectangle {
+                                width: 175px;
+                                border-radius: 16px;
+                                background: #050c17;
+                                border-width: 1.5px;
+                                border-color: #1e3a5f;
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    alignment: space-between;
+                                    Text { text: "TURBO BOOST"; font-size: 11px; font-weight: 700; color: #64748b; horizontal-alignment: center; }
+                                    Text {
+                                        text: root.obd-boost;
+                                        font-size: 32px; font-weight: 700;
+                                        color: #38bdf8;
+                                        horizontal-alignment: center;
+                                    }
+                                    Rectangle {
+                                        height: 8px; border-radius: 4px; background: #0e1c30; clip: true;
+                                        Rectangle {
+                                            x: 0; y: 0; height: parent.height;
+                                            width: parent.width * root.obd-boost-ratio;
+                                            border-radius: 4px; background: #38bdf8;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text { text: root.perf-power-hp; font-size: 13px; font-weight: 700; color: #e2e8f0; }
+                                        Text { text: root.perf-torque-nm; font-size: 13px; font-weight: 700; color: #7dd3fc; }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Quiet Bottom Highway Status Strip
+                        Rectangle {
+                            height: 44px;
+                            border-radius: 12px;
+                            background: #050c17;
+                            border-width: 1px;
+                            border-color: #172b45;
+
+                            HorizontalLayout {
+                                padding-left: 16px; padding-right: 16px; alignment: space-between;
+                                Text { text: "Eau " + root.obd-coolant; font-size: 13px; font-weight: 700; color: root.perf-cold-engine ? #38bdf8 : #94a3b8; vertical-alignment: center; }
+                                Text { text: "Autonomie " + root.perf-range-km; font-size: 13px; font-weight: 700; color: #7dd3fc; vertical-alignment: center; }
+                                Text { text: "Coût " + root.perf-trip-cost-eur; font-size: 13px; font-weight: 700; color: #34d399; vertical-alignment: center; }
+                                Text { text: root.clock-time; font-size: 14px; font-weight: 700; color: #f8fafc; vertical-alignment: center; }
+                            }
+                        }
+                    }
+
+                    // ---------------------------------------------------------
+                    // MAIN 3-COLUMN RACING STAGE (CORSA & ALFA QUADRIFOGLIO)
+                    // ---------------------------------------------------------
+                    if root.cockpit-theme != "minimal": HorizontalLayout {
                         vertical-stretch: 1;
                         spacing: 9px;
 
-                        // COLUMN 1 (LEFT): PRECISION 2D G-FORCE SPHERE (Crimson Racing Glow)
+                        // COLUMN 1 (LEFT): PRECISION 2D G-FORCE SPHERE
                         Rectangle {
                             width: 214px;
                             border-radius: 13px;
-                            background: @linear-gradient(170deg, #170810 0%, #0a0509 100%);
+                            background: root.cockpit-theme == "quadrifoglio"
+                                ? @linear-gradient(170deg, #082016 0%, #04100b 100%)
+                                : @linear-gradient(170deg, #170810 0%, #0a0509 100%);
                             border-width: 1.5px;
                             border-color: root.perf-g-total >= 0.65 ? #ff1e3c
-                                : root.perf-g-total >= 0.32 ? #ff6b2b
-                                : #4a1826;
+                                : root.perf-g-total >= 0.32 ? #f59e0b
+                                : root.cockpit-theme == "quadrifoglio" ? #14533b : #4a1826;
 
                             VerticalLayout {
                                 padding: 9px;
@@ -1657,16 +2129,19 @@ export component DashboardWindow inherits Window {
                                         text: "G-FORCE";
                                         font-size: 11px;
                                         font-weight: 700;
-                                        color: #d494a4;
+                                        color: root.cockpit-theme == "quadrifoglio" ? #6ee7b7 : #d494a4;
                                         vertical-alignment: center;
                                     }
 
                                     Rectangle {
                                         height: 22px;
                                         border-radius: 11px;
-                                        background: @linear-gradient(90deg, #4a0e1b 0%, #7a1426 100%);
+                                        background: root.cockpit-theme == "quadrifoglio"
+                                            ? @linear-gradient(90deg, #064e3b 0%, #059669 100%)
+                                            : @linear-gradient(90deg, #4a0e1b 0%, #7a1426 100%);
                                         border-width: 1px;
-                                        border-color: root.perf-g-total >= 0.45 ? #ff1e3c : #c8233c;
+                                        border-color: root.perf-g-total >= 0.45 ? #ff1e3c
+                                            : root.cockpit-theme == "quadrifoglio" ? #34d399 : #c8233c;
 
                                         HorizontalLayout {
                                             padding-left: 8px;
@@ -1684,7 +2159,7 @@ export component DashboardWindow inherits Window {
 
                                 // Concentric Racing G-Sphere (166 x 166 · scale: ±0.60G lon / ±0.35G lat)
                                 Rectangle {
-                                    height: 170px;
+                                    height: 168px;
 
                                     g-sphere := Rectangle {
                                         width: 166px;
@@ -1692,9 +2167,11 @@ export component DashboardWindow inherits Window {
                                         x: (parent.width - self.width) / 2;
                                         y: (parent.height - self.height) / 2;
                                         border-radius: 83px;
-                                        background: @radial-gradient(circle, #2a0a14 0%, #12060b 55%, #070407 100%);
+                                        background: root.cockpit-theme == "quadrifoglio"
+                                            ? @radial-gradient(circle, #0a2e1f 0%, #051610 55%, #030a07 100%)
+                                            : @radial-gradient(circle, #2a0a14 0%, #12060b 55%, #070407 100%);
                                         border-width: 1.5px;
-                                        border-color: #6b1d30;
+                                        border-color: root.cockpit-theme == "quadrifoglio" ? #10b981 : #6b1d30;
 
                                         // Outer mid-ring (~0.40G lon / ~0.23G lat)
                                         Rectangle {
@@ -1705,7 +2182,7 @@ export component DashboardWindow inherits Window {
                                             border-radius: 54px;
                                             background: transparent;
                                             border-width: 1px;
-                                            border-color: #4f1726;
+                                            border-color: root.cockpit-theme == "quadrifoglio" ? #0e593e : #4f1726;
                                         }
 
                                         // Inner ring (~0.20G lon / ~0.12G lat)
@@ -1717,26 +2194,27 @@ export component DashboardWindow inherits Window {
                                             border-radius: 26px;
                                             background: transparent;
                                             border-width: 1px;
-                                            border-color: #3d121e;
+                                            border-color: root.cockpit-theme == "quadrifoglio" ? #0c422f : #3d121e;
                                         }
 
                                         // Crosshairs
-                                        Rectangle { x: 8px; y: 82.5px; width: 150px; height: 1px; background: #4a1826; }
-                                        Rectangle { x: 82.5px; y: 8px; width: 1px; height: 150px; background: #4a1826; }
+                                        Rectangle { x: 8px; y: 82.5px; width: 150px; height: 1px; background: root.cockpit-theme == "quadrifoglio" ? #0e593e : #4a1826; }
+                                        Rectangle { x: 82.5px; y: 8px; width: 1px; height: 150px; background: root.cockpit-theme == "quadrifoglio" ? #0e593e : #4a1826; }
 
-                                        // Axis labels with real scales (±0.60G vertical, ±0.35G lateral)
-                                        Text { x: 0; y: 4px; width: parent.width; text: "FREIN 0.6"; font-size: 8px; font-weight: 700; color: #ff2a4b; horizontal-alignment: center; }
-                                        Text { x: 0; y: 151px; width: parent.width; text: "ACCÉL 0.6"; font-size: 8px; font-weight: 700; color: #ff8c38; horizontal-alignment: center; }
-                                        Text { x: 5px; y: 76px; text: "G .35"; font-size: 8px; font-weight: 700; color: #b8788a; }
-                                        Text { x: 136px; y: 76px; text: ".35 D"; font-size: 8px; font-weight: 700; color: #b8788a; }
+                                        // Axis labels with ±1.0 G calibration on both axes
+                                        Text { x: 0; y: 4px; width: parent.width; text: "FREIN 1G"; font-size: 8px; font-weight: 700; color: root.cockpit-theme == "quadrifoglio" ? #34d399 : #ff2a4b; horizontal-alignment: center; }
+                                        Text { x: 0; y: 151px; width: parent.width; text: "ACCÉL 1G"; font-size: 8px; font-weight: 700; color: root.cockpit-theme == "quadrifoglio" ? #fbbf24 : #ff8c38; horizontal-alignment: center; }
+                                        Text { x: 6px; y: 76px; text: "G 1"; font-size: 8px; font-weight: 700; color: root.cockpit-theme == "quadrifoglio" ? #6ee7b7 : #b8788a; }
+                                        Text { x: 146px; y: 76px; text: "1 D"; font-size: 8px; font-weight: 700; color: root.cockpit-theme == "quadrifoglio" ? #6ee7b7 : #b8788a; }
 
-                                        // Glowing 2D G-Ball: full travel at ±0.60 G lon (accel/brake) and ±0.35 G lat (left/right)
-                                        property <float> clat: max(-1.0, min(1.0, root.perf-g-lat / 0.35));
-                                        property <float> clon: max(-1.0, min(1.0, root.perf-g-lon / 0.60));
+                                        // Glowing 2D G-Ball: full travel at ±1.0 G longitudinal & lateral
+                                        property <float> clat: max(-1.0, min(1.0, root.perf-g-lat));
+                                        property <float> clon: max(-1.0, min(1.0, root.perf-g-lon));
                                         property <length> cx: 83px + self.clat * 66px;
                                         property <length> cy: 83px + self.clon * 66px;
                                         property <color> ball-color: root.perf-g-total >= 0.45 ? #ff1e3c
-                                            : root.perf-g-total >= 0.22 ? #ff6b2b
+                                            : root.perf-g-total >= 0.22 ? #f59e0b
+                                            : root.cockpit-theme == "quadrifoglio" ? #10b981
                                             : #ff3b5c;
 
                                         Rectangle {
@@ -1776,15 +2254,18 @@ export component DashboardWindow inherits Window {
                             }
                         }
 
-                        // COLUMN 2 (CENTER): MASSIVE HERO GEAR + SPEED + CH/NM (Crimson Radial Glow)
+                        // COLUMN 2 (CENTER): MASSIVE HERO GEAR + SPEED + CH/NM
                         Rectangle {
                             horizontal-stretch: 1;
                             border-radius: 13px;
-                            background: @radial-gradient(circle, #330915 0%, #16070d 55%, #090407 100%);
+                            background: root.cockpit-theme == "quadrifoglio"
+                                ? @radial-gradient(circle, #0b3b28 0%, #071e15 55%, #040d09 100%)
+                                : @radial-gradient(circle, #330915 0%, #16070d 55%, #090407 100%);
                             border-width: 1.5px;
                             border-color: root.perf-shift-urgent ? #ff1e3c
                                 : root.obd-shift-hint == "up" ? #ff6b2b
                                 : root.obd-shift-hint == "down" ? #38bdf8
+                                : root.cockpit-theme == "quadrifoglio" ? #10b981
                                 : #61192a;
 
                             VerticalLayout {
@@ -1803,11 +2284,13 @@ export component DashboardWindow inherits Window {
                                         background: root.perf-shift-urgent ? #6b0f22
                                             : root.obd-shift-hint == "up" ? #4f2209
                                             : root.obd-shift-hint == "down" ? #0e2a47
+                                            : root.cockpit-theme == "quadrifoglio" ? #093022
                                             : #2a0d16;
                                         border-width: 1px;
                                         border-color: root.perf-shift-urgent ? #ff1e3c
                                             : root.obd-shift-hint == "up" ? #ff6b2b
                                             : root.obd-shift-hint == "down" ? #38bdf8
+                                            : root.cockpit-theme == "quadrifoglio" ? #34d399
                                             : #781f35;
 
                                         HorizontalLayout {
@@ -1943,36 +2426,41 @@ export component DashboardWindow inherits Window {
                         // COLUMN 3 (RIGHT): DIESEL/ESSENCE TOGGLE + CHRONOS + ENGINE GUARD + THROTTLE + RESET
                         VerticalLayout {
                             width: 222px;
-                            spacing: 6px;
+                            spacing: 4px;
 
                             // Fuel-Type Switcher (DIESEL / ESSENCE) + Reset Button
                             HorizontalLayout {
-                                height: 32px;
+                                height: 28px;
                                 spacing: 6px;
 
                                 Rectangle {
                                     horizontal-stretch: 1;
-                                    border-radius: 9px;
-                                    background: ft_ta.pressed ? #4d1322 : @linear-gradient(90deg, #240a13 0%, #14070c 100%);
+                                    border-radius: 8px;
+                                    background: ft_ta.pressed ? #4d1322
+                                        : root.cockpit-theme == "quadrifoglio"
+                                            ? @linear-gradient(90deg, #07291c 0%, #04140e 100%)
+                                            : @linear-gradient(90deg, #240a13 0%, #14070c 100%);
                                     border-width: 1px;
-                                    border-color: root.perf-fuel-type == "diesel" ? #ff6b2b : #ff1e3c;
+                                    border-color: root.cockpit-theme == "quadrifoglio" ? #10b981
+                                        : (root.perf-fuel-type == "diesel" ? #ff6b2b : #ff1e3c);
 
                                     HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 8px;
+                                        padding-left: 9px;
+                                        padding-right: 9px;
                                         alignment: space-between;
                                         Text {
-                                            text: root.perf-fuel-type == "diesel" ? "⛽ DIESEL" : "⚡ ESSENCE";
+                                            text: root.perf-fuel-type == "diesel" ? "DIESEL" : "ESSENCE";
                                             font-size: 11px;
                                             font-weight: 700;
-                                            color: root.perf-fuel-type == "diesel" ? #ff8c38 : #ff3355;
+                                            color: root.cockpit-theme == "quadrifoglio" ? #34d399
+                                                : (root.perf-fuel-type == "diesel" ? #ff8c38 : #ff3355);
                                             vertical-alignment: center;
                                         }
                                         Text {
                                             text: root.perf-fuel-type == "diesel" ? "5k" : "7k";
                                             font-size: 10px;
                                             font-weight: 700;
-                                            color: #b06a7c;
+                                            color: root.cockpit-theme == "quadrifoglio" ? #6ee7b7 : #b06a7c;
                                             vertical-alignment: center;
                                         }
                                     }
@@ -1983,11 +2471,12 @@ export component DashboardWindow inherits Window {
                                 }
 
                                 Rectangle {
-                                    width: 68px;
-                                    border-radius: 9px;
-                                    background: reset_ta.pressed ? #6b0f22 : #1e0a11;
+                                    width: 66px;
+                                    border-radius: 8px;
+                                    background: reset_ta.pressed ? #6b0f22
+                                        : root.cockpit-theme == "quadrifoglio" ? #072017 : #1e0a11;
                                     border-width: 1px;
-                                    border-color: #6b1d30;
+                                    border-color: root.cockpit-theme == "quadrifoglio" ? #14533b : #6b1d30;
 
                                     Text {
                                         text: "RESET";
@@ -2004,26 +2493,29 @@ export component DashboardWindow inherits Window {
                                 }
                             }
 
-                            // 3 Sleek Horizontal Motorsport Chrono Bars (Crimson-Tinted)
+                            // 3 Sleek Horizontal Motorsport Chrono Bars (Theme-Tinted)
                             Rectangle {
-                                height: 42px;
-                                border-radius: 10px;
+                                height: 35px;
+                                border-radius: 9px;
                                 background: root.perf-t-0-50-live
                                     ? @linear-gradient(90deg, #540f1e 0%, #1c080f 100%)
-                                    : @linear-gradient(90deg, #1b0910 0%, #0d060a 100%);
+                                    : root.cockpit-theme == "quadrifoglio"
+                                        ? @linear-gradient(90deg, #072419 0%, #04120c 100%)
+                                        : @linear-gradient(90deg, #1b0910 0%, #0d060a 100%);
                                 border-width: 1px;
-                                border-color: root.perf-t-0-50-live ? #ff3b5c : #431623;
+                                border-color: root.perf-t-0-50-live ? #ff3b5c
+                                    : root.cockpit-theme == "quadrifoglio" ? #14533b : #431623;
                                 clip: true;
 
-                                Rectangle { x: 0; y: 0; width: 4px; height: parent.height; background: #ff3b5c; }
+                                Rectangle { x: 0; y: 0; width: 4px; height: parent.height; background: root.cockpit-theme == "quadrifoglio" ? #10b981 : #ff3b5c; }
                                 HorizontalLayout {
                                     padding-left: 12px;
                                     padding-right: 11px;
                                     alignment: space-between;
-                                    Text { text: "0 – 50"; font-size: 12px; font-weight: 700; color: #d494a4; vertical-alignment: center; }
+                                    Text { text: "0 – 50"; font-size: 12px; font-weight: 700; color: root.cockpit-theme == "quadrifoglio" ? #6ee7b7 : #d494a4; vertical-alignment: center; }
                                     Text {
                                         text: root.perf-t-0-50;
-                                        font-size: 20px;
+                                        font-size: 18px;
                                         font-weight: 700;
                                         color: root.perf-t-0-50-live ? #ff4d6a : #ffffff;
                                         vertical-alignment: center;
@@ -2032,24 +2524,27 @@ export component DashboardWindow inherits Window {
                             }
 
                             Rectangle {
-                                height: 42px;
-                                border-radius: 10px;
+                                height: 35px;
+                                border-radius: 9px;
                                 background: root.perf-t-0-100-live
                                     ? @linear-gradient(90deg, #6b0c1f 0%, #24070f 100%)
-                                    : @linear-gradient(90deg, #1b0910 0%, #0d060a 100%);
+                                    : root.cockpit-theme == "quadrifoglio"
+                                        ? @linear-gradient(90deg, #072419 0%, #04120c 100%)
+                                        : @linear-gradient(90deg, #1b0910 0%, #0d060a 100%);
                                 border-width: 1px;
-                                border-color: root.perf-t-0-100-live ? #ff1e3c : #431623;
+                                border-color: root.perf-t-0-100-live ? #ff1e3c
+                                    : root.cockpit-theme == "quadrifoglio" ? #14533b : #431623;
                                 clip: true;
 
-                                Rectangle { x: 0; y: 0; width: 4px; height: parent.height; background: #ff1e3c; }
+                                Rectangle { x: 0; y: 0; width: 4px; height: parent.height; background: root.cockpit-theme == "quadrifoglio" ? #34d399 : #ff1e3c; }
                                 HorizontalLayout {
                                     padding-left: 12px;
                                     padding-right: 11px;
                                     alignment: space-between;
-                                    Text { text: "0 – 100"; font-size: 12px; font-weight: 700; color: #d494a4; vertical-alignment: center; }
+                                    Text { text: "0 – 100"; font-size: 12px; font-weight: 700; color: root.cockpit-theme == "quadrifoglio" ? #6ee7b7 : #d494a4; vertical-alignment: center; }
                                     Text {
                                         text: root.perf-t-0-100;
-                                        font-size: 20px;
+                                        font-size: 18px;
                                         font-weight: 700;
                                         color: root.perf-t-0-100-live ? #ff1e3c : #ffffff;
                                         vertical-alignment: center;
@@ -2058,24 +2553,27 @@ export component DashboardWindow inherits Window {
                             }
 
                             Rectangle {
-                                height: 42px;
-                                border-radius: 10px;
+                                height: 35px;
+                                border-radius: 9px;
                                 background: root.perf-t-80-120-live
                                     ? @linear-gradient(90deg, #52200a 0%, #1c0b06 100%)
-                                    : @linear-gradient(90deg, #1b0910 0%, #0d060a 100%);
+                                    : root.cockpit-theme == "quadrifoglio"
+                                        ? @linear-gradient(90deg, #072419 0%, #04120c 100%)
+                                        : @linear-gradient(90deg, #1b0910 0%, #0d060a 100%);
                                 border-width: 1px;
-                                border-color: root.perf-t-80-120-live ? #ff7b29 : #431623;
+                                border-color: root.perf-t-80-120-live ? #ff7b29
+                                    : root.cockpit-theme == "quadrifoglio" ? #14533b : #431623;
                                 clip: true;
 
-                                Rectangle { x: 0; y: 0; width: 4px; height: parent.height; background: #ff7b29; }
+                                Rectangle { x: 0; y: 0; width: 4px; height: parent.height; background: root.cockpit-theme == "quadrifoglio" ? #fbbf24 : #ff7b29; }
                                 HorizontalLayout {
                                     padding-left: 12px;
                                     padding-right: 11px;
                                     alignment: space-between;
-                                    Text { text: "80 – 120"; font-size: 12px; font-weight: 700; color: #d494a4; vertical-alignment: center; }
+                                    Text { text: "80 – 120"; font-size: 12px; font-weight: 700; color: root.cockpit-theme == "quadrifoglio" ? #6ee7b7 : #d494a4; vertical-alignment: center; }
                                     Text {
                                         text: root.perf-t-80-120;
-                                        font-size: 20px;
+                                        font-size: 18px;
                                         font-weight: 700;
                                         color: root.perf-t-80-120-live ? #ff8c38 : #ffffff;
                                         vertical-alignment: center;
@@ -2085,42 +2583,47 @@ export component DashboardWindow inherits Window {
 
                             // Vmax + Engine Warmth Guard
                             HorizontalLayout {
-                                height: 38px;
-                                spacing: 6px;
+                                height: 34px;
+                                spacing: 5px;
 
                                 Rectangle {
                                     horizontal-stretch: 1;
-                                    border-radius: 9px;
-                                    background: #14080d;
+                                    border-radius: 8px;
+                                    background: root.cockpit-theme == "quadrifoglio" ? #061b13 : #14080d;
                                     border-width: 1px;
-                                    border-color: #431623;
+                                    border-color: root.cockpit-theme == "quadrifoglio" ? #14533b : #431623;
 
                                     VerticalLayout {
-                                        padding: 5px;
+                                        padding: 4px;
                                         alignment: center;
-                                        Text { text: "VMAX"; font-size: 8px; font-weight: 700; color: #a87584; horizontal-alignment: center; }
-                                        Text { text: root.perf-vmax; font-size: 13px; font-weight: 700; color: #ffffff; horizontal-alignment: center; }
+                                        Text {
+                                            text: root.perf-records-saved ? "VMAX (REC)" : "VMAX";
+                                            font-size: 8px; font-weight: 700;
+                                            color: root.perf-records-saved ? #fbbf24 : #a87584;
+                                            horizontal-alignment: center;
+                                        }
+                                        Text { text: root.perf-vmax; font-size: 12px; font-weight: 700; color: #ffffff; horizontal-alignment: center; }
                                     }
                                 }
 
                                 Rectangle {
                                     horizontal-stretch: 1.35;
-                                    border-radius: 9px;
+                                    border-radius: 8px;
                                     background: root.perf-coolant-state == "hot" ? #540d1b
                                         : root.perf-coolant-state == "cold" ? #0e2742
-                                        : #14080d;
+                                        : root.cockpit-theme == "quadrifoglio" ? #061b13 : #14080d;
                                     border-width: 1px;
                                     border-color: root.perf-coolant-state == "hot" ? #ff1e3c
                                         : root.perf-coolant-state == "cold" ? #38bdf8
-                                        : #431623;
+                                        : root.cockpit-theme == "quadrifoglio" ? #14533b : #431623;
 
                                     VerticalLayout {
-                                        padding: 5px;
+                                        padding: 4px;
                                         alignment: center;
-                                        Text { text: "MOTEUR"; font-size: 8px; font-weight: 700; color: #a87584; horizontal-alignment: center; }
+                                        Text { text: "MOTEUR"; font-size: 8px; font-weight: 700; color: root.cockpit-theme == "quadrifoglio" ? #6ee7b7 : #a87584; horizontal-alignment: center; }
                                         Text {
                                             text: root.perf-coolant-label;
-                                            font-size: 12px;
+                                            font-size: 11px;
                                             font-weight: 700;
                                             color: root.perf-coolant-state == "hot" ? #ff2a4b
                                                 : root.perf-coolant-state == "cold" ? #38bdf8
@@ -2132,13 +2635,13 @@ export component DashboardWindow inherits Window {
                                 }
                             }
 
-                            // Racing Crimson Gradient Throttle Bar
+                            // Racing Gradient Throttle Bar (Theme-Tinted)
                             Rectangle {
                                 vertical-stretch: 1;
                                 border-radius: 9px;
-                                background: #14080d;
+                                background: root.cockpit-theme == "quadrifoglio" ? #061b13 : #14080d;
                                 border-width: 1px;
-                                border-color: #431623;
+                                border-color: root.cockpit-theme == "quadrifoglio" ? #14533b : #431623;
 
                                 VerticalLayout {
                                     padding-left: 10px;
@@ -2267,7 +2770,7 @@ export component DashboardWindow inherits Window {
 
                                 HorizontalLayout {
                                     alignment: space-between;
-                                    Text { text: "RÉSERVOIR CARBURANT (PID 012F) :  " + root.obd-fuel; font-size: 13px; font-weight: 700; color: #e2f1f5; }
+                                    Text { text: "NIVEAU CARBURANT :  " + root.obd-fuel; font-size: 13px; font-weight: 700; color: #e2f1f5; }
                                     Text { text: "Autonomie estimée : " + root.perf-range-km; font-size: 14px; font-weight: 700; color: #14d4b4; }
                                 }
 
@@ -2339,8 +2842,8 @@ export component DashboardWindow inherits Window {
                                 horizontal-stretch: 1; border-radius: 12px; background: #0d1626; border-width: 1px; border-color: #223554;
                                 VerticalLayout {
                                     padding: 10px; alignment: space-between;
-                                    Text { text: "SUIE / TEMP FAP"; font-size: 9px; font-weight: 700; color: #8aa2c4; }
-                                    Text { text: root.perf-dpf-soot + " · " + root.perf-dpf-temp; font-size: 17px; font-weight: 700; color: root.obd-dpf-regen ? #f59e0b : #14d4b4; overflow: elide; }
+                                    Text { text: "EAU / ADMISSION"; font-size: 9px; font-weight: 700; color: #8aa2c4; }
+                                    Text { text: root.obd-coolant + " · " + root.perf-intake-temp; font-size: 17px; font-weight: 700; color: root.perf-cold-engine ? #38bdf8 : #14d4b4; overflow: elide; }
                                 }
                             }
                             Rectangle {
@@ -2355,16 +2858,34 @@ export component DashboardWindow inherits Window {
                                 horizontal-stretch: 1; border-radius: 12px; background: #0d1626; border-width: 1px; border-color: #223554;
                                 VerticalLayout {
                                     padding: 10px; alignment: space-between;
-                                    Text { text: "VANNE EGR / λ"; font-size: 9px; font-weight: 700; color: #8aa2c4; }
-                                    Text { text: root.perf-egr-pct + " · λ " + root.perf-lambda-val; font-size: 16px; font-weight: 700; color: #ffffff; overflow: elide; }
+                                    Text { text: "VANNE EGR"; font-size: 9px; font-weight: 700; color: #8aa2c4; }
+                                    Text { text: root.perf-egr-pct; font-size: 19px; font-weight: 700; color: #ffffff; overflow: elide; }
                                 }
                             }
                             Rectangle {
-                                horizontal-stretch: 1; border-radius: 12px; background: #0d1626; border-width: 1px; border-color: #223554;
+                                horizontal-stretch: 1.25; border-radius: 12px;
+                                background: root.perf-batt-health-state == "bad" ? #2a0d14
+                                    : root.perf-batt-health-state == "warn" ? #291c09
+                                    : #0d1626;
+                                border-width: 1px;
+                                border-color: root.perf-batt-health-state == "bad" ? #f87171
+                                    : root.perf-batt-health-state == "warn" ? #fbbf24
+                                    : #223554;
                                 VerticalLayout {
-                                    padding: 10px; alignment: space-between;
-                                    Text { text: "EAU / HUILE / BATT"; font-size: 9px; font-weight: 700; color: #8aa2c4; }
-                                    Text { text: root.obd-coolant + " · " + root.obd-battery; font-size: 16px; font-weight: 700; color: #14d4b4; overflow: elide; }
+                                    padding: 9px; alignment: space-between;
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text { text: "SANTÉ BATT 12V"; font-size: 9px; font-weight: 700; color: #8aa2c4; }
+                                        Text { text: root.perf-batt-crank-min; font-size: 9px; font-weight: 700; color: #94a3b8; }
+                                    }
+                                    Text {
+                                        text: root.perf-batt-health-label;
+                                        font-size: 14px; font-weight: 700;
+                                        color: root.perf-batt-health-state == "bad" ? #f87171
+                                            : root.perf-batt-health-state == "warn" ? #fbbf24
+                                            : #14d4b4;
+                                        overflow: elide;
+                                    }
                                 }
                             }
                         }
@@ -2385,7 +2906,7 @@ export component DashboardWindow inherits Window {
                                 HorizontalLayout {
                                     alignment: space-between;
                                     Text {
-                                        text: root.perf-dtc-count > 0 ? "⚠️ CODES DÉFAUTS CALCULATEUR (" + root.perf-dtc-count + ")" : "✅ DIAGNOSTIC CALCULATEUR (MODES 03 & 07)";
+                                        text: root.perf-dtc-count > 0 ? "⚠️ CODES DÉFAUTS MOTEUR (" + root.perf-dtc-count + ")" : "✅ DIAGNOSTIC MOTEUR";
                                         font-size: 13px; font-weight: 700;
                                         color: root.perf-dtc-count > 0 ? #f87171 : #14d4b4;
                                     }
@@ -2417,15 +2938,15 @@ export component DashboardWindow inherits Window {
 
                                 HorizontalLayout {
                                     height: 44px;
-                                    spacing: 10px;
+                                    spacing: 8px;
 
                                     Rectangle {
                                         horizontal-stretch: 1;
                                         border-radius: 11px;
                                         background: rd_ta.pressed ? #0284c7 : #38bdf8;
                                         Text {
-                                            text: "🔍 Lire défauts (ECU)";
-                                            font-size: 14px; font-weight: 700; color: #041524;
+                                            text: "Lire défauts (ECU)";
+                                            font-size: 13px; font-weight: 700; color: #041524;
                                             horizontal-alignment: center; vertical-alignment: center;
                                         }
                                         rd_ta := TouchArea { clicked => { root.diag-read-dtcs(); } }
@@ -2438,12 +2959,27 @@ export component DashboardWindow inherits Window {
                                         border-width: 1.5px;
                                         border-color: #f87171;
                                         Text {
-                                            text: root.dtc-clear-armed ? "⚠️ CONFIRMER EFFACEMENT" : "🧹 Effacer voyant (Mode 04)";
-                                            font-size: 13px; font-weight: 700;
+                                            text: root.dtc-clear-armed ? "CONFIRMER EFFACEMENT" : "Effacer défauts";
+                                            font-size: 12px; font-weight: 700;
                                             color: root.dtc-clear-armed ? #ffffff : #fca5a5;
                                             horizontal-alignment: center; vertical-alignment: center;
                                         }
                                         TouchArea { clicked => { root.diag-clear-dtcs(); } }
+                                    }
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        border-radius: 11px;
+                                        background: bb_ta.pressed ? #b45309 : #2a1d06;
+                                        border-width: 1.5px;
+                                        border-color: #f59e0b;
+                                        Text {
+                                            text: "Boîte Noire 60 s";
+                                            font-size: 12px; font-weight: 700;
+                                            color: #fde68a;
+                                            horizontal-alignment: center; vertical-alignment: center;
+                                        }
+                                        bb_ta := TouchArea { clicked => { root.capture-blackbox(); } }
                                     }
                                 }
 
@@ -2614,67 +3150,182 @@ export component DashboardWindow inherits Window {
             }
 
             // =================================================================
-            // PAGE 4: SYSTÈME & CAPTEURS VOITURE
+            // PAGE 4: TOP 3 STATIONS GAZOLE MOINS CHÈRES + MODE GARAGISTE
             // =================================================================
-            if root.active-page == "system": VerticalLayout {
+            if root.active-page == "stations": VerticalLayout {
                 vertical-stretch: 1;
-                spacing: 12px;
+                spacing: 10px;
 
-                HorizontalLayout {
+                // Top 3 cheapest nearby Gazole stations synced from iPhone
+                if root.st0-ok: VerticalLayout {
                     vertical-stretch: 1;
-                    spacing: 12px;
+                    spacing: 9px;
 
-                    TelemetryCard {
-                        horizontal-stretch: 1;
-                        label: "VERSION CARFLUXOID";
-                        value: root.version-text;
-                        hint: "Build " + root.build-text;
-                        accent-color: Palette.accent;
+                    // Station #1 (Cheapest — highlighted emerald)
+                    Rectangle {
+                        height: 82px;
+                        border-radius: 15px;
+                        background: @linear-gradient(120deg, #0b2d2c 0%, #0a1824 100%);
+                        border-width: 1.5px;
+                        border-color: #14d4b4;
+
+                        HorizontalLayout {
+                            padding-left: 16px; padding-right: 14px; spacing: 12px; alignment: space-between;
+                            VerticalLayout {
+                                horizontal-stretch: 1; alignment: center; spacing: 5px;
+                                HorizontalLayout {
+                                    spacing: 8px; alignment: start;
+                                    Rectangle {
+                                        height: 20px; width: 114px; border-radius: 10px; background: #103f3b;
+                                        Text { text: "LA MOINS CHÈRE"; font-size: 9px; font-weight: 700; color: #22e3c3; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                    Text { text: root.st0-dist; font-size: 13px; font-weight: 600; color: #7dd3fc; vertical-alignment: center; }
+                                }
+                                Text { text: root.st0-name; font-size: 17px; font-weight: 700; color: #ffffff; overflow: elide; }
+                            }
+                            Text { text: root.st0-price; font-size: 24px; font-weight: 700; color: #22e3c3; vertical-alignment: center; }
+                            Rectangle {
+                                width: 96px; height: 46px; y: (parent.height - self.height) / 2;
+                                border-radius: 12px;
+                                background: st0_ta.pressed ? #0fb89b : #14d4b4;
+                                Text { text: "Waze ›"; font-size: 15px; font-weight: 700; color: #041d1c; horizontal-alignment: center; vertical-alignment: center; }
+                                st0_ta := TouchArea { clicked => { root.navigate-station(0); } }
+                            }
+                        }
                     }
 
-                    TelemetryCard {
-                        horizontal-stretch: 1;
-                        label: "TEMPÉRATURE CPU";
-                        value: root.cpu-temp;
-                        hint: "Raspberry Pi Zero 2 W";
-                        accent-color: Palette.amber;
+                    // Station #2
+                    if root.st1-ok: Rectangle {
+                        height: 78px;
+                        border-radius: 15px;
+                        background: Palette.surface;
+                        border-width: 1px;
+                        border-color: Palette.border;
+
+                        HorizontalLayout {
+                            padding-left: 16px; padding-right: 14px; spacing: 12px; alignment: space-between;
+                            VerticalLayout {
+                                horizontal-stretch: 1; alignment: center; spacing: 4px;
+                                Text { text: "#2  ·  " + root.st1-dist; font-size: 12px; font-weight: 600; color: Palette.muted; }
+                                Text { text: root.st1-name; font-size: 16px; font-weight: 700; color: Palette.ink; overflow: elide; }
+                            }
+                            Text { text: root.st1-price; font-size: 22px; font-weight: 700; color: #f8fafc; vertical-alignment: center; }
+                            Rectangle {
+                                width: 96px; height: 44px; y: (parent.height - self.height) / 2;
+                                border-radius: 12px;
+                                background: st1_ta.pressed ? #1e3a5f : #14263b;
+                                border-width: 1px; border-color: #2b4c73;
+                                Text { text: "Waze ›"; font-size: 14px; font-weight: 700; color: #7dd3fc; horizontal-alignment: center; vertical-alignment: center; }
+                                st1_ta := TouchArea { clicked => { root.navigate-station(1); } }
+                            }
+                        }
                     }
 
-                    TelemetryCard {
-                        horizontal-stretch: 1;
-                        label: "ÉCRAN AUTORADIO";
-                        value: root.display-status;
-                        hint: "Projection Android Auto";
-                        accent-color: Palette.blue;
+                    // Station #3
+                    if root.st2-ok: Rectangle {
+                        height: 78px;
+                        border-radius: 15px;
+                        background: Palette.surface;
+                        border-width: 1px;
+                        border-color: Palette.border;
+
+                        HorizontalLayout {
+                            padding-left: 16px; padding-right: 14px; spacing: 12px; alignment: space-between;
+                            VerticalLayout {
+                                horizontal-stretch: 1; alignment: center; spacing: 4px;
+                                Text { text: "#3  ·  " + root.st2-dist; font-size: 12px; font-weight: 600; color: Palette.muted; }
+                                Text { text: root.st2-name; font-size: 16px; font-weight: 700; color: Palette.ink; overflow: elide; }
+                            }
+                            Text { text: root.st2-price; font-size: 22px; font-weight: 700; color: #cbd5e1; vertical-alignment: center; }
+                            Rectangle {
+                                width: 96px; height: 44px; y: (parent.height - self.height) / 2;
+                                border-radius: 12px;
+                                background: st2_ta.pressed ? #1e3a5f : #14263b;
+                                border-width: 1px; border-color: #2b4c73;
+                                Text { text: "Waze ›"; font-size: 14px; font-weight: 700; color: #7dd3fc; horizontal-alignment: center; vertical-alignment: center; }
+                                st2_ta := TouchArea { clicked => { root.navigate-station(2); } }
+                            }
+                        }
                     }
                 }
 
-                HorizontalLayout {
+                if !root.st0-ok: Rectangle {
                     vertical-stretch: 1;
-                    spacing: 12px;
+                    border-radius: 16px;
+                    background: Palette.surface;
+                    border-width: 1px;
+                    border-color: Palette.border;
 
-                    TelemetryCard {
-                        horizontal-stretch: 1;
-                        label: "GPS VOITURE (iAP2)";
-                        value: root.gps-status;
-                        hint: "Antenne véhicule vers iPhone";
-                        accent-color: Palette.accent;
+                    VerticalLayout {
+                        padding: 20px; alignment: center; spacing: 8px;
+                        Text { text: "En attente des stations Gazole"; font-size: 18px; font-weight: 700; color: Palette.ink; horizontal-alignment: center; }
+                        Text { text: "Ouvrez l'app CarFluxoid sur l'iPhone pour synchroniser le Top 3 des stations les moins chères autour de vous."; font-size: 13px; color: Palette.muted; horizontal-alignment: center; wrap: word-wrap; }
+                    }
+                }
+
+                // Bottom Useful Tools Row: Mode Garagiste + Boîte Noire 60 s
+                HorizontalLayout {
+                    height: 60px;
+                    spacing: 10px;
+
+                    Rectangle {
+                        horizontal-stretch: 1.5;
+                        border-radius: 14px;
+                        background: root.valet-active ? #3b2307 : Palette.surface;
+                        border-width: 1.5px;
+                        border-color: root.valet-active ? #f59e0b : Palette.border;
+
+                        HorizontalLayout {
+                            padding-left: 16px; padding-right: 14px; alignment: space-between;
+                            VerticalLayout {
+                                alignment: center; spacing: 2px;
+                                Text {
+                                    text: root.valet-active ? "Mode Garagiste ACTIF" : "Mode Garagiste / Prêt";
+                                    font-size: 14px; font-weight: 700;
+                                    color: root.valet-active ? #fcd34d : Palette.ink;
+                                }
+                                Text {
+                                    text: root.valet-active ? "Audit km, vitesse & régime froid en cours" : "Surveille la voiture au garage / CT";
+                                    font-size: 11px; color: Palette.muted;
+                                }
+                            }
+                            ToggleSwitch {
+                                y: 13px;
+                                checked: root.valet-active;
+                                toggled => { root.toggle-valet-mode(); }
+                            }
+                        }
                     }
 
-                    TelemetryCard {
+                    Rectangle {
                         horizontal-stretch: 1;
-                        label: "PHARES (JOUR/NUIT)";
-                        value: root.night-status;
-                        hint: "Capteur luminosité voiture";
-                        accent-color: Palette.blue;
-                    }
+                        border-radius: 14px;
+                        background: bb_st_ta.pressed ? #92400e : #241908;
+                        border-width: 1px;
+                        border-color: #f59e0b;
 
-                    TelemetryCard {
-                        horizontal-stretch: 1;
-                        label: "PORTAIL WEB / OTA";
-                        value: root.web-url;
-                        hint: "Wi-Fi " + root.wifi-name;
-                        accent-color: Palette.accent;
+                        Text {
+                            text: "Boîte Noire 60 s";
+                            font-size: 14px; font-weight: 700; color: #fde68a;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                        bb_st_ta := TouchArea { clicked => { root.capture-blackbox(); } }
+                    }
+                }
+
+                // Compact 1-line version & feedback footer
+                HorizontalLayout {
+                    height: 22px;
+                    alignment: space-between;
+                    Text {
+                        text: root.notice != "" ? root.notice : ("CarFluxoid " + root.version-text + " · http://" + root.web-url);
+                        font-size: 11px; font-weight: 600;
+                        color: root.notice != "" ? Palette.accent : Palette.subtle;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: "Autonomie : " + root.perf-range-km;
+                        font-size: 11px; font-weight: 600; color: Palette.muted;
                     }
                 }
             }
@@ -2785,6 +3436,289 @@ export component DashboardWindow inherits Window {
     }
 
     // =========================================================================
+    // FULL-SCREEN 15-SECOND AUTOMATIC END-OF-TRIP SUMMARY (AUDI / PORSCHE STYLE)
+    // =========================================================================
+    if root.trip-summary-active && !root.alert-flash-active: Rectangle {
+        x: root.safe-inset-x;
+        y: root.safe-inset-y;
+        width: root.width - root.safe-inset-x * 2;
+        height: root.height - root.safe-inset-y * 2;
+        background: @linear-gradient(150deg, #050a12 0%, #091524 55%, #061019 100%);
+        clip: true;
+
+        // Subtle tap-anywhere dismiss backdrop
+        TouchArea { clicked => { root.dismiss-trip-summary(); } }
+
+        Rectangle {
+            x: 24px;
+            y: 18px;
+            width: parent.width - 48px;
+            height: parent.height - 36px;
+            border-radius: 22px;
+            background: @linear-gradient(160deg, #0d1828 0%, #08101c 100%);
+            border-width: 1.5px;
+            border-color: root.trip-summary-status-ok ? #14b8a6 : #f59e0b;
+            clip: true;
+
+            // Top glowing automotive accent stripe
+            Rectangle {
+                x: 0; y: 0; width: parent.width; height: 4px;
+                background: root.trip-summary-status-ok
+                    ? @linear-gradient(90deg, transparent 0%, #14d4b4 35%, #38bdf8 65%, transparent 100%)
+                    : @linear-gradient(90deg, transparent 0%, #f59e0b 35%, #ef4444 65%, transparent 100%);
+            }
+
+            VerticalLayout {
+                padding: 22px;
+                spacing: 14px;
+                alignment: space-between;
+
+                // Header row: Title + Status pill + Clock
+                HorizontalLayout {
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        spacing: 3px;
+                        Text {
+                            text: "BILAN DE FIN DE TRAJET";
+                            font-size: 11px;
+                            font-weight: 700;
+                            letter-spacing: 1.2px;
+                            color: #14d4b4;
+                        }
+                        Text {
+                            text: "Trajet terminé · Ma Fiat Tipo";
+                            font-size: 24px;
+                            font-weight: 700;
+                            color: #f8fafc;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: end;
+
+                        // Turbo & FAP Health Pill
+                        Rectangle {
+                            height: 32px;
+                            y: 6px;
+                            border-radius: 16px;
+                            background: root.trip-summary-status-ok ? #063b33 : #451a03;
+                            border-width: 1px;
+                            border-color: root.trip-summary-status-ok ? #14d4b4 : #f59e0b;
+
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 7px;
+                                alignment: center;
+
+                                Rectangle {
+                                    width: 8px; height: 8px;
+                                    y: 12px;
+                                    border-radius: 4px;
+                                    background: root.trip-summary-status-ok ? #22e3c3 : #fbbf24;
+                                }
+                                Text {
+                                    text: root.trip-summary-status-label;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: root.trip-summary-status-ok ? #6ff7df : #fde68a;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.clock-time;
+                            font-size: 26px;
+                            font-weight: 700;
+                            color: #cbd5e1;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // 4 Hero KPI Tiles (Distance, Durée, Conso Moyenne, Coût Réel)
+                HorizontalLayout {
+                    height: 118px;
+                    spacing: 12px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 15px;
+                        background: #101e31;
+                        border-width: 1px;
+                        border-color: #1e334d;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            alignment: space-between;
+                            Text { text: "DISTANCE"; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; color: #7c94b0; }
+                            Text { text: root.trip-summary-distance; font-size: 28px; font-weight: 700; color: #ffffff; }
+                            Text { text: "Parcourue"; font-size: 11px; color: #647b96; }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 15px;
+                        background: #101e31;
+                        border-width: 1px;
+                        border-color: #1e334d;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            alignment: space-between;
+                            Text { text: "DURÉE"; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; color: #7c94b0; }
+                            Text { text: root.trip-summary-duration; font-size: 28px; font-weight: 700; color: #ffffff; }
+                            Text { text: "Temps moteur"; font-size: 11px; color: #647b96; }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 15px;
+                        background: #101e31;
+                        border-width: 1px;
+                        border-color: #1e334d;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            alignment: space-between;
+                            Text { text: "CONSO MOY."; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; color: #7c94b0; }
+                            Text { text: root.trip-summary-avg-l100; font-size: 24px; font-weight: 700; color: #38bdf8; }
+                            Text { text: "1.6 MultiJet"; font-size: 11px; color: #647b96; }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 15px;
+                        background: @linear-gradient(150deg, #0b2e2d 0%, #0a1f29 100%);
+                        border-width: 1.5px;
+                        border-color: #1b6b63;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            alignment: space-between;
+                            Text { text: "COÛT RÉEL"; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; color: #5ef3d9; }
+                            Text { text: root.trip-summary-cost-eur; font-size: 28px; font-weight: 700; color: #22e3c3; }
+                            Text { text: "Tarif " + root.fuel-price-label; font-size: 11px; color: #7bbcb5; }
+                        }
+                    }
+                }
+
+                // 3 Secondary Insight Pills (Score Éco + Bar, Pic G-Force, Vitesse Max)
+                HorizontalLayout {
+                    height: 78px;
+                    spacing: 12px;
+
+                    Rectangle {
+                        horizontal-stretch: 2;
+                        border-radius: 14px;
+                        background: #0d1829;
+                        border-width: 1px;
+                        border-color: #1c2e45;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 7px;
+                            alignment: center;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: "SCORE ÉCO-CONDUITE"; font-size: 10px; font-weight: 700; color: #7c94b0; vertical-alignment: center; }
+                                Text {
+                                    text: root.trip-summary-eco-score + " / 100";
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    color: root.trip-summary-eco-score >= 75 ? #22e3c3 : root.trip-summary-eco-score >= 50 ? #fbbf24 : #f87171;
+                                }
+                            }
+                            Rectangle {
+                                height: 10px;
+                                border-radius: 5px;
+                                background: #16263d;
+                                clip: true;
+                                Rectangle {
+                                    x: 0; y: 0;
+                                    height: parent.height;
+                                    width: parent.width * (root.trip-summary-eco-score / 100.0);
+                                    border-radius: 5px;
+                                    background: root.trip-summary-eco-score >= 75 ? #14d4b4 : root.trip-summary-eco-score >= 50 ? #f59e0b : #ef4444;
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 14px;
+                        background: #0d1829;
+                        border-width: 1px;
+                        border-color: #1c2e45;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            alignment: center;
+                            spacing: 3px;
+                            Text { text: "PIC G-FORCE"; font-size: 10px; font-weight: 700; color: #7c94b0; horizontal-alignment: center; }
+                            Text { text: root.trip-summary-g-peak; font-size: 22px; font-weight: 700; color: #fbbf24; horizontal-alignment: center; }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 14px;
+                        background: #0d1829;
+                        border-width: 1px;
+                        border-color: #1c2e45;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            alignment: center;
+                            spacing: 3px;
+                            Text { text: "VITESSE MAX"; font-size: 10px; font-weight: 700; color: #7c94b0; horizontal-alignment: center; }
+                            Text { text: root.trip-summary-vmax; font-size: 22px; font-weight: 700; color: #f8fafc; horizontal-alignment: center; }
+                        }
+                    }
+                }
+
+                // Bottom footer bar: Auto-close note + Dismiss button
+                HorizontalLayout {
+                    height: 44px;
+                    alignment: space-between;
+
+                    Text {
+                        text: "Trajet sauvegardé · Fermeture automatique dans 15 s";
+                        font-size: 12px;
+                        color: #7c94b0;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        width: 156px;
+                        height: 42px;
+                        border-radius: 12px;
+                        background: ts_close.pressed ? #0fb89b : #14d4b4;
+
+                        Text {
+                            text: "Fermer";
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: #041d1c;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        ts_close := TouchArea { clicked => { root.dismiss-trip-summary(); } }
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================================
     // FULL-SCREEN 4-SECOND CARPLAY CRITICAL ALERT FLASH OVERLAY
     // =========================================================================
     if root.alert-flash-active: Rectangle {
@@ -2816,9 +3750,9 @@ export component DashboardWindow inherits Window {
                 alignment: center;
 
                 Text {
-                    text: root.alert-flash-severity == "critical" ? "⚠️ ALERTE CRITIQUE CARFLUXOID"
-                        : root.alert-flash-severity == "warning" ? "⚡ ATTENTION VÉHICULE"
-                        : "✅ INFORMATION MOTEUR";
+                    text: root.alert-flash-severity == "critical" ? "ALERTE CRITIQUE CARFLUXOID"
+                        : root.alert-flash-severity == "warning" ? "ATTENTION VÉHICULE"
+                        : "INFORMATION MOTEUR";
                     font-size: 14px;
                     font-weight: 700;
                     letter-spacing: 1.2px;

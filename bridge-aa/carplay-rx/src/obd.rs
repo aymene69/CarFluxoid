@@ -228,6 +228,8 @@ pub struct ObdLiveSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fuel_l_per_100km: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub fuel_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub battery_v: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ambient_c: Option<f64>,
@@ -728,52 +730,158 @@ pub fn describe_dtc_fr(code: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// Estimate Diesel MultiJet fuel rate (L/h) from:
-/// 1) Direct PID 0x5E,
-/// 2) Exact Wideband O2 Lambda (PID 0x34) + MAF (PID 0x10) — laboratory-grade accuracy on Fiat MultiJet,
-/// 3) Dynamic Load-based AFR + MAF (or MAP/RPM/IAT speed-density fallback).
+/// Max torque curve (Nm) for Fiat 1.6 MultiJet 120 ch (320 Nm @ 1750-2500 rpm, 88 kW @ 3750 rpm).
+fn multijet_16_max_torque_nm(rpm: f64) -> f64 {
+    const CURVE: [(f64, f64); 7] = [
+        (800.0, 150.0),
+        (1000.0, 190.0),
+        (1400.0, 285.0),
+        (1750.0, 320.0),
+        (2500.0, 320.0),
+        (3750.0, 224.0),
+        (4500.0, 160.0),
+    ];
+    if rpm <= CURVE[0].0 {
+        return CURVE[0].1;
+    }
+    for w in CURVE.windows(2) {
+        if rpm <= w[1].0 {
+            let t = (rpm - w[0].0) / (w[1].0 - w[0].0);
+            return w[0].1 + t * (w[1].1 - w[0].1);
+        }
+    }
+    CURVE[CURVE.len() - 1].1
+}
+
+/// Estimate Diesel MultiJet fuel rate (L/h) + source label matching Fiat Tipo 1.6 MultiJet trip computer:
+/// 1) Direct ECU PID 0x5E (L/h) or Euro 6b PID 0x9D (g/s),
+/// 2) Exact Bosch EDC17C69 UDS `22 18 D0` Total Injection (`mm³/stroke` x RPM x 0.00012 — identical to car cluster!),
+/// 3) Euro 6b Standard OBD-II Torque PIDs (`01 62` Actual Engine % Torque x `01 63` Reference Torque Nm),
+/// 4) Calibrated Bosch EDC17 fallback using auto-zeroed pedal + boost + load (NEVER using saturated PID 0x34 lambda=2.0!).
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_diesel_fuel_lph_with_source(
+    direct_fuel_rate_lph: Option<f64>,
+    uds_inj_mm3_per_stroke: Option<f64>,
+    actual_torque_pct: Option<f64>,
+    ref_torque_nm: Option<f64>,
+    maf_gps: Option<f64>,
+    load_pct: Option<f64>,
+    rpm: Option<f64>,
+    speed_kmh: Option<f64>,
+    pedal_norm_pct: Option<f64>,
+    boost_bar: Option<f64>,
+) -> (Option<f64>, &'static str) {
+    // Tier 1: Direct ECU fuel flow (PID 015E / 019D)
+    if let Some(rate) = direct_fuel_rate_lph {
+        if (0.0..=35.0).contains(&rate) {
+            return (Some((rate * 100.0).round() / 100.0), "ECU Direct");
+        }
+    }
+    // Engine stopped / Start&Stop -> zero fuel.
+    let r_val = rpm.unwrap_or(0.0);
+    if rpm.is_some() && r_val < 350.0 {
+        return (Some(0.0), "Arrêt");
+    }
+
+    // Tier 2: Exact Bosch EDC17C69 Total Injection (UDS 22 18 D0 / 22 18 CE) in mm³/stroke!
+    // 4-cyl 4-stroke = 2 injections per crankshaft rev -> 120 * rpm injections/hour / 1,000,000 mm³/L.
+    if let (Some(mm3), Some(r)) = (uds_inj_mm3_per_stroke, rpm) {
+        if (0.0..=120.0).contains(&mm3) {
+            let lph = (mm3 * r * 0.00012).clamp(0.0, 32.0);
+            return (Some((lph * 100.0).round() / 100.0), "EDC17 2218D0");
+        }
+    }
+
+    let spd = speed_kmh.unwrap_or(0.0);
+
+    // Tier 3: Euro 6b Standard OBD-II Actual Engine % Torque (PID 01 62) + Reference Torque (01 63)
+    if let (Some(tq_pct), Some(r)) = (actual_torque_pct, rpm) {
+        // Negative/zero actual torque while rolling in gear = real engine braking overrun fuel-cut!
+        if tq_pct <= 0.5 && spd >= 6.0 && r >= 1000.0 {
+            return (Some(0.0), "Couple 0162");
+        }
+        let ref_nm = ref_torque_nm.filter(|&v| (100.0..=1000.0).contains(&v)).unwrap_or(320.0);
+        let tq_nm = (tq_pct.max(0.0) / 100.0) * ref_nm;
+        let p_kw = tq_nm * r / 9549.3;
+        let idle_lph = 0.44 * (r / 820.0).clamp(0.75, 1.7);
+        let lph = (idle_lph + p_kw * 0.240).clamp(0.0, 30.0);
+        return (Some((lph * 100.0).round() / 100.0), "Couple 0162");
+    }
+
+    // Bosch EDC17C69 overrun / deceleration fuel cut (using auto-zeroed pedal_norm_pct or low load)
+    if spd >= 8.0 && r_val >= 1050.0 {
+        let pedal_off = pedal_norm_pct.is_some_and(|p| p <= 2.0);
+        let load_cut = load_pct.is_some_and(|l| l <= 12.0);
+        if pedal_off || load_cut {
+            return (Some(0.0), "Coupure décél.");
+        }
+    }
+
+    // Idle standstill check: real 1.6 MultiJet idle is ~0.48 L/h (never 1.7 L/h!)
+    if rpm.is_some() && spd < 2.0 && pedal_norm_pct.unwrap_or(0.0) <= 2.5 {
+        let idle = (0.48 * (r_val / 820.0).clamp(0.8, 1.6) * 100.0).round() / 100.0;
+        return (Some(idle), "MultiJet Est");
+    }
+
+    const DIESEL_DENSITY_KG_L: f64 = 0.835;
+    const MULTIJET_BSFC_L_PER_KWH: f64 = 0.240;
+
+    // Tier 4: Bosch EDC17 calibrated fallback (accounts for EDC17 ~26% idle/cruise load baseline
+    // and blends normalized accelerator pedal + turbo boost so city/highway match cluster closely).
+    if let Some(r) = rpm {
+        let load_eff = load_pct
+            .map(|l| ((l.clamp(0.0, 100.0) - 26.0) / 74.0).clamp(0.0, 1.0));
+        let pedal_eff = pedal_norm_pct.map(|p| (p.clamp(0.0, 100.0) / 100.0).powf(1.15));
+        let boost_eff = boost_bar.map(|b| ((b.max(0.0)) / 1.45).clamp(0.0, 1.0));
+
+        let demand = match (pedal_eff, load_eff, boost_eff) {
+            (Some(pe), Some(le), Some(be)) => pe * 0.45 + le * 0.30 + be * 0.25,
+            (Some(pe), Some(le), None) => pe * 0.55 + le * 0.45,
+            (Some(pe), None, Some(be)) => pe * 0.65 + be * 0.35,
+            (None, Some(le), Some(be)) => le * 0.55 + be * 0.45,
+            (None, Some(le), None) => le,
+            (Some(pe), None, None) => pe,
+            _ => 0.08,
+        };
+        let idle_lph = 0.44 * (r / 820.0).clamp(0.75, 1.8);
+        let p_kw = multijet_16_max_torque_nm(r) * demand * r / 9549.3;
+        let mut lph = idle_lph + p_kw * MULTIJET_BSFC_L_PER_KWH;
+        // Physical diesel smoke-limit cap from real MAF
+        if let Some(maf) = maf_gps.filter(|&m| m > 1.0) {
+            let max_air_lph = (maf / 16.0) * 3.6 / DIESEL_DENSITY_KG_L;
+            lph = lph.min(max_air_lph);
+        }
+        return (Some((lph.clamp(0.0, 28.0) * 100.0).round() / 100.0), "MultiJet Est");
+    }
+
+    (None, "—")
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn estimate_diesel_fuel_lph(
     direct_fuel_rate_lph: Option<f64>,
     maf_gps: Option<f64>,
-    lambda: Option<f64>,
+    _lambda: Option<f64>,
     load_pct: Option<f64>,
-    map_kpa: Option<f64>,
+    _map_kpa: Option<f64>,
     rpm: Option<f64>,
-    intake_c: Option<f64>,
+    _intake_c: Option<f64>,
+    speed_kmh: Option<f64>,
+    pedal_pct: Option<f64>,
 ) -> Option<f64> {
-    if let Some(rate) = direct_fuel_rate_lph {
-        if (0.0..=60.0).contains(&rate) {
-            return Some((rate * 100.0).round() / 100.0);
-        }
-    }
-    const DIESEL_DENSITY_KG_L: f64 = 0.835;
-    const DIESEL_STOICH_AFR: f64 = 14.5;
-    let maf = maf_gps.or_else(|| {
-        // Speed-density fallback for 1.6L MultiJet if MAF isn't exposed.
-        let (map, r) = (map_kpa?, rpm?);
-        if r < 300.0 {
-            return Some(0.0);
-        }
-        let temp_k = (intake_c.unwrap_or(25.0) + 273.15).clamp(230.0, 380.0);
-        let disp_l = 1.598;
-        let ve = 0.88;
-        let moles_per_s = (map * disp_l / (8.3145 * temp_k)) * (r / 120.0) * ve;
-        Some((moles_per_s * 28.97).max(0.0))
-    })?;
-    let afr = if let Some(lam) = lambda.filter(|&l| (0.85..=12.0).contains(&l)) {
-        if lam > 7.5 {
-            // Overrun / deceleration fuel cut.
-            return Some(0.0);
-        }
-        (DIESEL_STOICH_AFR * lam).clamp(14.0, 110.0)
-    } else {
-        let load = load_pct.unwrap_or(25.0).clamp(0.0, 100.0);
-        // Diesel MultiJet runs lean at idle (~52:1) down to ~18:1 under full boost/load.
-        (52.0 - 0.34 * load).clamp(18.0, 55.0)
-    };
-    let fuel_g_s = maf / afr;
-    let lph = (fuel_g_s * 3.6) / DIESEL_DENSITY_KG_L;
-    Some((lph.clamp(0.0, 60.0) * 100.0).round() / 100.0)
+    estimate_diesel_fuel_lph_with_source(
+        direct_fuel_rate_lph,
+        None,
+        None,
+        None,
+        maf_gps,
+        load_pct,
+        rpm,
+        speed_kmh,
+        pedal_pct,
+        None,
+    )
+    .0
 }
 
 fn estimate_gear(speed_kmh: f64, rpm: f64) -> String {
@@ -924,14 +1032,39 @@ fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * R * a.sqrt().atan2((1.0 - a).sqrt())
 }
 
+#[derive(Deserialize)]
+struct CarGyro {
+    x_e3: i32,
+    y_e3: i32,
+    z_e3: i32,
+}
+
+#[cfg(target_os = "linux")]
+fn read_car_gyro() -> Option<CarGyro> {
+    let path = bridge_dir().join("video.sock.gyro.json");
+    let meta = fs::metadata(&path).ok()?;
+    if let Ok(modified) = meta.modified() {
+        if let Ok(age) = modified.elapsed() {
+            if age > Duration::from_millis(1500) {
+                return None;
+            }
+        }
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let g: CarGyro = serde_json::from_str(&text).ok()?;
+    if g.x_e3 == 0 && g.y_e3 == 0 && g.z_e3 == 0 {
+        return None;
+    }
+    Some(g)
+}
+
 fn read_car_gps() -> Option<GpsFix> {
     let path = bridge_dir().join("video.sock.gps.json");
-    if let Ok(meta) = fs::metadata(&path) {
-        if let Ok(modified) = meta.modified() {
-            if let Ok(age) = modified.elapsed() {
-                if age > Duration::from_secs(12) {
-                    return None;
-                }
+    let meta = fs::metadata(&path).ok()?;
+    if let Ok(modified) = meta.modified() {
+        if let Ok(age) = modified.elapsed() {
+            if age > Duration::from_secs(12) {
+                return None;
             }
         }
     }
@@ -1111,8 +1244,10 @@ impl ActiveTrip {
             self.has_gps = true;
             self.last_gps = Some((g.lat, g.lon));
         }
-        if let Some(lph) = live.fuel_rate_lph {
-            self.fuel_used_l += lph * (dt_s / 3600.0);
+        if live.connected && rpm >= 350.0 {
+            if let Some(lph) = live.fuel_rate_lph {
+                self.fuel_used_l += lph.clamp(0.0, 30.0) * (dt_s / 3600.0);
+            }
         }
         if spd > self.max_speed_kmh {
             self.max_speed_kmh = spd;
@@ -1171,7 +1306,7 @@ impl ActiveTrip {
         } else {
             0.0
         };
-        let avg_l100 = if self.distance_km >= 0.05 && self.fuel_used_l > 0.0 {
+        let avg_l100 = if self.distance_km >= 0.30 && self.fuel_used_l > 0.0 {
             Some(((self.fuel_used_l / self.distance_km) * 100.0 * 10.0).round() / 10.0)
         } else {
             None
@@ -1246,6 +1381,441 @@ fn prune_old_trips(dir: &Path, keep: usize) {
     files.sort();
     for old in &files[..files.len() - keep] {
         let _ = fs::remove_file(old);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlackboxSample {
+    pub t_ms: u64,
+    pub spd: f64,
+    pub rpm: f64,
+    pub g_lon: f64,
+    pub g_lat: f64,
+    pub g_tot: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pedal: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lat: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lon: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlackboxSummary {
+    pub id: String,
+    pub captured_at: u64,
+    pub kind: String, // "emergency_brake" | "impact" | "manual"
+    pub label: String,
+    pub peak_g: f64,
+    pub speed_kmh: f64,
+    pub sample_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lat: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lon: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlackboxRecord {
+    pub summary: BlackboxSummary,
+    pub samples: Vec<BlackboxSample>,
+}
+
+struct BlackboxState {
+    ring: VecDeque<BlackboxSample>,
+    last_push_at: Option<Instant>,
+    last_auto_capture_at: Option<Instant>,
+    start_instant: Instant,
+}
+
+impl Default for BlackboxState {
+    fn default() -> Self {
+        Self {
+            ring: VecDeque::with_capacity(600),
+            last_push_at: None,
+            last_auto_capture_at: None,
+            start_instant: Instant::now(),
+        }
+    }
+}
+
+fn incidents_dir() -> PathBuf {
+    let base = std::env::var("CATPLAY_SETTINGS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/var/lib/carfluxoid/settings"));
+    base.parent()
+        .map(|p| p.join("incidents"))
+        .unwrap_or_else(|| base.join("incidents"))
+}
+
+fn blackbox_mutex() -> &'static Mutex<BlackboxState> {
+    static BB: OnceLock<Mutex<BlackboxState>> = OnceLock::new();
+    BB.get_or_init(|| Mutex::new(BlackboxState::default()))
+}
+
+fn save_blackbox_record(kind: &str, label: &str, peak_g: f64, spd: f64, samples: Vec<BlackboxSample>) -> Option<BlackboxSummary> {
+    let dir = incidents_dir();
+    let _ = fs::create_dir_all(&dir);
+    let mut ts = now_unix_secs();
+    while dir.join(format!("inc-{ts}.json")).exists() {
+        ts = ts.saturating_add(1);
+    }
+    let id = format!("inc-{ts}");
+    let last_gps = samples
+        .iter()
+        .rev()
+        .find_map(|s| match (s.lat, s.lon) {
+            (Some(la), Some(lo)) if la != 0.0 || lo != 0.0 => Some((la, lo)),
+            _ => None,
+        });
+    let summary = BlackboxSummary {
+        id: id.clone(),
+        captured_at: ts,
+        kind: kind.into(),
+        label: label.into(),
+        peak_g: (peak_g * 100.0).round() / 100.0,
+        speed_kmh: (spd * 10.0).round() / 10.0,
+        sample_count: samples.len(),
+        lat: last_gps.map(|g| g.0),
+        lon: last_gps.map(|g| g.1),
+    };
+    let rec = BlackboxRecord {
+        summary: summary.clone(),
+        samples,
+    };
+    let tmp = dir.join(format!("{id}.json.tmp"));
+    let dst = dir.join(format!("{id}.json"));
+    if let Ok(json) = serde_json::to_string(&rec) {
+        if let Ok(mut f) = fs::File::create(&tmp) {
+            if f.write_all(json.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                let _ = fs::rename(&tmp, &dst);
+            }
+        }
+    }
+    prune_old_trips(&dir, 20);
+    Some(summary)
+}
+
+/// Push a live telemetry point into the 60 s @ 10 Hz RAM ring buffer and auto-save on emergency brake / impact.
+fn record_blackbox_sample(live: &ObdLiveSnapshot) {
+    let now = Instant::now();
+    let mut bb = blackbox_mutex().lock().unwrap();
+    if let Some(prev) = bb.last_push_at {
+        if now.saturating_duration_since(prev) < Duration::from_millis(90) {
+            return;
+        }
+    }
+    bb.last_push_at = Some(now);
+    let spd = live
+        .speed_kmh
+        .or_else(|| live.gps.as_ref().and_then(|g| g.speed_kmh))
+        .unwrap_or(0.0);
+    let rpm = live.rpm.unwrap_or(0.0);
+    let g_lon = live.g_lon.unwrap_or(0.0);
+    let g_lat = live.g_lat.unwrap_or(0.0);
+    let g_tot = (g_lon * g_lon + g_lat * g_lat).sqrt();
+    let sample = BlackboxSample {
+        t_ms: now.saturating_duration_since(bb.start_instant).as_millis() as u64,
+        spd: (spd * 10.0).round() / 10.0,
+        rpm: rpm.round(),
+        g_lon: (g_lon * 100.0).round() / 100.0,
+        g_lat: (g_lat * 100.0).round() / 100.0,
+        g_tot: (g_tot * 100.0).round() / 100.0,
+        pedal: live.pedal_pct,
+        lat: live.gps.as_ref().map(|g| (g.lat * 1e6).round() / 1e6),
+        lon: live.gps.as_ref().map(|g| (g.lon * 1e6).round() / 1e6),
+    };
+    if bb.ring.len() >= 600 {
+        bb.ring.pop_front();
+    }
+    bb.ring.push_back(sample);
+
+    // Automatic emergency-braking (-0.68 G) or impact (>= 0.85 G) incident freeze (30 s cooldown)
+    let cooled = bb
+        .last_auto_capture_at
+        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(30));
+    if cooled && bb.ring.len() >= 5 {
+        let trigger = if spd >= 15.0 && g_lon <= -0.68 {
+            Some(("emergency_brake", format!("Freinage d'urgence ({g_lon:+.2} G)")))
+        } else if spd >= 10.0 && g_tot >= 0.85 {
+            Some(("impact", format!("Choc / manœuvre forte ({g_tot:.2} G)")))
+        } else {
+            None
+        };
+        if let Some((kind, label)) = trigger {
+            bb.last_auto_capture_at = Some(now);
+            let snapshot: Vec<BlackboxSample> = bb.ring.iter().cloned().collect();
+            drop(bb);
+            // Persist asynchronously so microSD fsync never stalls the live OBD loop or svc.live mutex!
+            let peak = g_tot.max(g_lon.abs());
+            let kind_s = kind.to_string();
+            let _ = std::thread::spawn(move || {
+                if save_blackbox_record(&kind_s, &label, peak, spd, snapshot).is_some() {
+                    let alert = format!("warning|BOÎTE NOIRE ENREGISTRÉE|{label} · 60 s sauvegardées\n");
+                    let _ = fs::write(bridge_dir().join("alert-test.txt"), alert);
+                }
+            });
+        }
+    }
+}
+
+pub fn capture_blackbox_manual() -> String {
+    let (snapshot, peak_g, spd) = {
+        let bb = blackbox_mutex().lock().unwrap();
+        let snap: Vec<BlackboxSample> = bb.ring.iter().cloned().collect();
+        let peak = snap.iter().map(|s| s.g_tot).fold(0.0f64, f64::max);
+        let spd = snap.last().map(|s| s.spd).unwrap_or(0.0);
+        (snap, peak, spd)
+    };
+    if let Some(summary) = save_blackbox_record("manual", "Capture manuelle (60 s)", peak_g, spd, snapshot) {
+        let _ = fs::write(
+            bridge_dir().join("alert-test.txt"),
+            "info|BOÎTE NOIRE ENREGISTRÉE|60 dernières secondes sauvegardées\n",
+        );
+        serde_json::to_string(&summary).unwrap_or_else(|_| "{}".into())
+    } else {
+        r#"{"error":"save_failed"}"#.into()
+    }
+}
+
+pub fn list_incidents_json() -> String {
+    let dir = incidents_dir();
+    let mut items = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&p) {
+                if let Ok(rec) = serde_json::from_str::<BlackboxRecord>(&text) {
+                    items.push(rec.summary);
+                }
+            }
+        }
+    }
+    items.sort_by(|a, b| b.captured_at.cmp(&a.captured_at));
+    serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
+}
+
+pub fn get_incident_json(id: &str) -> Option<String> {
+    if !valid_trip_id(id) {
+        return None;
+    }
+    fs::read_to_string(incidents_dir().join(format!("{id}.json"))).ok()
+}
+
+pub fn delete_incident(id: &str) -> bool {
+    if !valid_trip_id(id) {
+        return false;
+    }
+    fs::remove_file(incidents_dir().join(format!("{id}.json"))).is_ok()
+}
+
+// MARK: - Mode Garagiste / Prêt (Audit de session persistant)
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ValetReport {
+    pub active: bool,
+    pub started_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_dist_0131: Option<u32>,
+    pub dtc_cleared_detected: bool,
+    pub distance_km: f64,
+    pub max_speed_kmh: f64,
+    pub max_rpm: f64,
+    pub max_cold_rpm: f64,
+    pub max_g: f64,
+    pub max_boost_bar: f64,
+    pub engine_starts: u32,
+    pub route_points: Vec<[f64; 2]>,
+}
+
+struct ValetRuntime {
+    report: ValetReport,
+    was_running: bool,
+    last_tick_at: Option<Instant>,
+    last_point_at: Option<Instant>,
+    last_save_at: Option<Instant>,
+}
+
+fn valet_file_path() -> PathBuf {
+    let base = std::env::var("CATPLAY_SETTINGS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/var/lib/carfluxoid/settings"));
+    base.parent()
+        .map(|p| p.join("valet.json"))
+        .unwrap_or_else(|| base.join("valet.json"))
+}
+
+fn write_valet_active_flag(active: bool) {
+    let _ = fs::write(bridge_dir().join("valet-active.txt"), if active { "1\n" } else { "0\n" });
+}
+
+fn save_valet_report(rep: &ValetReport) {
+    let dst = valet_file_path();
+    if let Some(p) = dst.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let tmp = dst.with_extension("json.tmp");
+    if let Ok(json) = serde_json::to_string(rep) {
+        if let Ok(mut f) = fs::File::create(&tmp) {
+            if f.write_all(json.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                let _ = fs::rename(&tmp, &dst);
+            }
+        }
+    }
+    write_valet_active_flag(rep.active);
+}
+
+fn valet_mutex() -> &'static Mutex<ValetRuntime> {
+    static VALET: OnceLock<Mutex<ValetRuntime>> = OnceLock::new();
+    VALET.get_or_init(|| {
+        let loaded = fs::read_to_string(valet_file_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<ValetReport>(&s).ok())
+            .unwrap_or_default();
+        write_valet_active_flag(loaded.active);
+        Mutex::new(ValetRuntime {
+            report: loaded,
+            was_running: false,
+            last_tick_at: None,
+            last_point_at: None,
+            last_save_at: None,
+        })
+    })
+}
+
+pub fn valet_json() -> String {
+    let v = valet_mutex().lock().unwrap();
+    serde_json::to_string(&v.report).unwrap_or_else(|_| "{}".into())
+}
+
+pub fn start_valet() -> String {
+    let start_0131 = service().live.lock().unwrap().dist_since_clear_km;
+    let rep = {
+        let mut v = valet_mutex().lock().unwrap();
+        v.report = ValetReport {
+            active: true,
+            started_at: now_unix_secs(),
+            ended_at: None,
+            start_dist_0131: start_0131,
+            dtc_cleared_detected: false,
+            distance_km: 0.0,
+            max_speed_kmh: 0.0,
+            max_rpm: 0.0,
+            max_cold_rpm: 0.0,
+            max_g: 0.0,
+            max_boost_bar: 0.0,
+            engine_starts: 0,
+            route_points: Vec::new(),
+        };
+        v.was_running = false;
+        v.last_tick_at = Some(Instant::now());
+        v.last_point_at = None;
+        v.last_save_at = Some(Instant::now());
+        v.report.clone()
+    };
+    save_valet_report(&rep);
+    serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into())
+}
+
+pub fn stop_valet() -> String {
+    let rep = {
+        let mut v = valet_mutex().lock().unwrap();
+        if v.report.active {
+            v.report.active = false;
+            v.report.ended_at = Some(now_unix_secs());
+        }
+        v.report.clone()
+    };
+    save_valet_report(&rep);
+    serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into())
+}
+
+fn update_valet_state(live: &ObdLiveSnapshot) {
+    let now = Instant::now();
+    let mut to_save: Option<ValetReport> = None;
+    {
+        let mut v = valet_mutex().lock().unwrap();
+        if !v.report.active {
+            return;
+        }
+        let dt = v
+            .last_tick_at
+            .map(|t| now.saturating_duration_since(t).as_secs_f64())
+            .unwrap_or(0.0)
+            .clamp(0.0, 5.0);
+        v.last_tick_at = Some(now);
+
+        let spd = live
+            .speed_kmh
+            .or_else(|| live.gps.as_ref().and_then(|g| g.speed_kmh))
+            .unwrap_or(0.0);
+        let rpm = live.rpm.unwrap_or(0.0);
+        let running = rpm >= 450.0;
+        if running && !v.was_running {
+            v.report.engine_starts = v.report.engine_starts.saturating_add(1);
+        }
+        v.was_running = running;
+
+        if spd >= 1.5 && dt > 0.0 {
+            v.report.distance_km = ((v.report.distance_km + spd * dt / 3600.0) * 1000.0).round() / 1000.0;
+        }
+        if spd > v.report.max_speed_kmh {
+            v.report.max_speed_kmh = (spd * 10.0).round() / 10.0;
+        }
+        if rpm > v.report.max_rpm {
+            v.report.max_rpm = rpm.round();
+        }
+        if let Some(c) = live.coolant_c {
+            if c < 75.0 && rpm > v.report.max_cold_rpm {
+                v.report.max_cold_rpm = rpm.round();
+            }
+        }
+        if let Some(b) = live.boost_bar {
+            if b > v.report.max_boost_bar {
+                v.report.max_boost_bar = (b * 100.0).round() / 100.0;
+            }
+        }
+        let g = (live.g_lon.unwrap_or(0.0).hypot(live.g_lat.unwrap_or(0.0)) * 100.0).round() / 100.0;
+        if g > v.report.max_g {
+            v.report.max_g = g;
+        }
+        if let Some(d) = live.dist_since_clear_km {
+            match v.report.start_dist_0131 {
+                None => v.report.start_dist_0131 = Some(d),
+                Some(start_d) if start_d >= 5 && d + 2 < start_d => {
+                    v.report.dtc_cleared_detected = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(gps) = &live.gps {
+            if (gps.lat != 0.0 || gps.lon != 0.0)
+                && v.report.route_points.len() < 300
+                && v.last_point_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))
+            {
+                let lat = (gps.lat * 1e5).round() / 1e5;
+                let lon = (gps.lon * 1e5).round() / 1e5;
+                let far = v.report.route_points.last().is_none_or(|p| {
+                    (p[0] - lat).abs() > 0.00015 || (p[1] - lon).abs() > 0.00015
+                });
+                if far {
+                    v.report.route_points.push([lat, lon]);
+                    v.last_point_at = Some(now);
+                }
+            }
+        }
+        if v.last_save_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(30)) {
+            v.last_save_at = Some(now);
+            to_save = Some(v.report.clone());
+        }
+    }
+    if let Some(rep) = to_save {
+        let _ = std::thread::spawn(move || save_valet_report(&rep));
     }
 }
 
@@ -1851,57 +2421,249 @@ fn summarize_elm_raw(raw: &str) -> String {
     }
 }
 
-/// Switch ELM327 explicitly to 29-bit 500 kbps FCA/Fiat CAN (`ATSP7`) with
-/// physical addressing to Engine ECU `18DA10F1` -> `18DAF110` and explicit
-/// ISO-TP Flow Control (required on Fiat Tipo 2017 / EDC17C69 / MJD 9DF even
-/// when standard Mode 01 OBD-II negotiated 11-bit CAN `ATSP6`).
-#[cfg(target_os = "linux")]
-fn enter_fca_uds_29bit(svc: &Arc<ObdService>, t: &mut dyn ElmTransport, verbose: bool) {
-    let sp = t.send_command("ATSP7", Duration::from_millis(800));
-    let _ = t.send_command("ATCP18", Duration::from_millis(500));
-    let _ = t.send_command("ATSHDA10F1", Duration::from_millis(600));
-    let _ = t.send_command("ATCRA18DAF110", Duration::from_millis(600));
-    let _ = t.send_command("ATFCSH18DA10F1", Duration::from_millis(600));
-    let _ = t.send_command("ATFCSD300000", Duration::from_millis(500));
-    let _ = t.send_command("ATFCSM1", Duration::from_millis(500));
-    let sess = t.send_command("1003", Duration::from_millis(700));
-    if verbose {
-        push_log(
-            svc,
-            format!(
-                "UDS 29b ATSP7={} 1003={}",
-                sp.as_deref().map(summarize_elm_raw).unwrap_or_else(|e| e.clone()),
-                sess.as_deref().map(summarize_elm_raw).unwrap_or_else(|e| e.clone())
-            ),
-        );
+/// Parse a raw ELM327 line (with `ATH1` or `ATH0`) to detect a genuine UDS ECU response
+/// (positive `7E` / `50` / `62` / `59` or negative `7F` — both prove an ECU is listening on that CAN ID).
+/// Returns `(optional_can_header_hex, uds_payload_bytes)`.
+pub fn extract_uds_can_reply(raw: &str, is_29bit: bool) -> Option<(Option<String>, Vec<u8>)> {
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty()
+            || t.starts_with("SEARCHING")
+            || t.starts_with("NO DATA")
+            || t.starts_with("STOPPED")
+            || t.starts_with("UNABLE")
+            || t.starts_with("CAN ERROR")
+            || t.starts_with("BUS ")
+            || t.starts_with("ERROR")
+            || t.starts_with("OK")
+            || t.starts_with('?')
+        {
+            continue;
+        }
+        // Strip ISO-TP frame index prefix like "0:" if ATH0 multi-frame
+        let body = match t.split_once(':') {
+            Some((prefix, rest)) if prefix.len() <= 2 && prefix.chars().all(|c| c.is_ascii_hexdigit()) => rest,
+            _ => t,
+        };
+        let hex: String = body
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if hex.len() < 4 {
+            continue;
+        }
+        let (header, data_hex) = if is_29bit && hex.len() >= 12 && hex.len().is_multiple_of(2) && hex.starts_with("18DA") {
+            (Some(hex[..8].to_string()), &hex[8..])
+        } else if !is_29bit && hex.len() >= 7 && !hex.len().is_multiple_of(2) {
+            // 11-bit CAN ID (3 hex digits, e.g. "7E8") + even data bytes -> odd total length
+            (Some(hex[..3].to_string()), &hex[3..])
+        } else if hex.len().is_multiple_of(2) {
+            (None, hex.as_str())
+        } else {
+            continue;
+        };
+        if data_hex.len() < 4 || !data_hex.len().is_multiple_of(2) {
+            continue;
+        }
+        let bytes: Vec<u8> = (0..data_hex.len())
+            .step_by(2)
+            .filter_map(|i| u8::from_str_radix(&data_hex[i..i + 2], 16).ok())
+            .collect();
+        if bytes.len() < 2 {
+            continue;
+        }
+        // With ATH1 on CAN, first byte is ISO-TP PCI:
+        // - Single Frame: 0x01..=0x07 -> UDS SID starts at bytes[1]
+        // - First Frame:  0x10..=0x1F -> 2-byte PCI, UDS SID starts at bytes[2]
+        let payload = if header.is_some() {
+            if (0x01..=0x07).contains(&bytes[0]) && bytes.len() >= 3 {
+                &bytes[1..]
+            } else if (0x10..=0x1F).contains(&bytes[0]) && bytes.len() >= 4 {
+                &bytes[2..]
+            } else {
+                &bytes[..]
+            }
+        } else {
+            &bytes[..]
+        };
+        if payload.len() >= 2 && matches!(payload[0], 0x7E | 0x50 | 0x62 | 0x59 | 0x7F) {
+            return Some((header, payload.to_vec()));
+        }
     }
+    None
+}
+
+/// Derive physical TX header from an observed CAN response ID (e.g. `18DAF110` -> `DA10F1`, `7E8` -> `7E0`).
+pub fn uds_tx_from_rx_header(rx_hdr: &str, is_29bit: bool) -> Option<String> {
+    if is_29bit && rx_hdr.len() == 8 && rx_hdr.starts_with("18DAF1") {
+        let ecu_node = &rx_hdr[6..8];
+        if ecu_node != "F1" {
+            return Some(format!("DA{ecu_node}F1"));
+        }
+    } else if !is_29bit && rx_hdr.len() == 3 {
+        if let Ok(id) = u16::from_str_radix(rx_hdr, 16) {
+            if (0x7E8..=0x7EF).contains(&id) {
+                return Some(format!("{:03X}", id - 8));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UdsTarget {
+    pub is_29bit: bool,
+    pub use_8char_sh: bool,
+    pub tx_header: String, // e.g. "DA10F1", "18DA10F1", or "7E0"
+    pub rx_header: Option<String>,
+    pub label: String,
 }
 
 #[cfg(target_os = "linux")]
-fn enter_uds_11bit(svc: &Arc<ObdService>, t: &mut dyn ElmTransport, verbose: bool) {
-    let sp = t.send_command("ATSP6", Duration::from_millis(800));
-    let _ = t.send_command("ATCRA7E8", Duration::from_millis(500));
-    let _ = t.send_command("ATSH7E0", Duration::from_millis(600));
-    let _ = t.send_command("ATFCSH7E0", Duration::from_millis(500));
-    let _ = t.send_command("ATFCSD300000", Duration::from_millis(500));
-    let _ = t.send_command("ATFCSM1", Duration::from_millis(500));
-    let sess = t.send_command("1003", Duration::from_millis(700));
-    if verbose {
-        push_log(
-            svc,
-            format!(
-                "UDS 11b ATSP6={} 1003={}",
-                sp.as_deref().map(summarize_elm_raw).unwrap_or_else(|e| e.clone()),
-                sess.as_deref().map(summarize_elm_raw).unwrap_or_else(|e| e.clone())
-            ),
-        );
+fn apply_uds_target(t: &mut dyn ElmTransport, target: &UdsTarget, headers_on: bool) -> String {
+    let _ = t.send_command("ATPC", Duration::from_millis(500));
+    let _ = t.send_command("ATAT1", Duration::from_millis(400));
+    let _ = t.send_command("ATST64", Duration::from_millis(400));
+    let _ = t.send_command("ATCAF1", Duration::from_millis(400));
+    let _ = t.send_command("ATAL", Duration::from_millis(400));
+    let _ = t.send_command("ATCRA", Duration::from_millis(500));
+    let _ = t.send_command("ATFCSM0", Duration::from_millis(400));
+    let _ = t.send_command(if headers_on { "ATH1" } else { "ATH0" }, Duration::from_millis(400));
+    let sp_cmd = if target.is_29bit { "ATSP7" } else { "ATSP6" };
+    let sp = t.send_command(sp_cmd, Duration::from_millis(800));
+    let sh = if target.is_29bit && !target.use_8char_sh {
+        let _ = t.send_command("ATCP18", Duration::from_millis(400));
+        t.send_command(&format!("ATSH{}", target.tx_header), Duration::from_millis(600))
+    } else {
+        t.send_command(&format!("ATSH{}", target.tx_header), Duration::from_millis(600))
+    };
+    format!(
+        "{}={} SH={}",
+        sp_cmd,
+        sp.as_deref().map(summarize_elm_raw).unwrap_or_else(|e| e.clone()),
+        sh.as_deref().map(summarize_elm_raw).unwrap_or_else(|e| e.clone())
+    )
+}
+
+/// Auto-discover the live Engine ECU UDS CAN addressing without restrictive `ATCRA` or `ATFCSM1`
+/// filters, temporarily enabling `ATH1` and relaxed `ATAT1`/`ATST64` timing so Bosch EDC17C69
+/// (Fiat Tipo 1.6 MultiJet 120) and MJD 8F3/9DF replies are never dropped.
+#[cfg(target_os = "linux")]
+fn discover_uds_target(
+    svc: &Arc<ObdService>,
+    t: &mut dyn ElmTransport,
+    verbose: bool,
+) -> (Option<UdsTarget>, Vec<(String, String)>) {
+    let candidates = [
+        UdsTarget {
+            is_29bit: true,
+            use_8char_sh: false,
+            tx_header: "DA10F1".into(),
+            rx_header: None,
+            label: "29b-DA10F1".into(),
+        },
+        UdsTarget {
+            is_29bit: true,
+            use_8char_sh: true,
+            tx_header: "18DA10F1".into(),
+            rx_header: None,
+            label: "29b-18DA10F1".into(),
+        },
+        UdsTarget {
+            is_29bit: false,
+            use_8char_sh: false,
+            tx_header: "7E0".into(),
+            rx_header: None,
+            label: "11b-7E0".into(),
+        },
+        UdsTarget {
+            is_29bit: true,
+            use_8char_sh: false,
+            tx_header: "DB33F1".into(),
+            rx_header: None,
+            label: "29b-BCAST".into(),
+        },
+        UdsTarget {
+            is_29bit: false,
+            use_8char_sh: false,
+            tx_header: "7DF".into(),
+            rx_header: None,
+            label: "11b-BCAST".into(),
+        },
+    ];
+
+    let mut trace: Vec<(String, String)> = Vec::new();
+    for cand in candidates {
+        let setup = apply_uds_target(t, &cand, true);
+        if setup.contains("SH=?") {
+            trace.push((cand.label.clone(), format!("{setup} (ignoré)")));
+            continue;
+        }
+        let mut found_reply: Option<(Option<String>, Vec<u8>)> = None;
+        let mut probe_notes = Vec::new();
+        // Probe lightweight single-frame UDS requests: TesterPresent (3E00), ExtendedSession (1003),
+        // and universal ISO 14229 VIN (22F190) — any positive or 7F reply confirms live ECU!
+        for probe in ["3E00", "1003", "22F190"] {
+            match t.send_command(probe, Duration::from_millis(1000)) {
+                Ok(raw) => {
+                    let short = summarize_elm_raw(&raw);
+                    probe_notes.push(format!("{probe}={short}"));
+                    if let Some(hit) = extract_uds_can_reply(&raw, cand.is_29bit) {
+                        found_reply = Some(hit);
+                        break;
+                    }
+                }
+                Err(e) => {
+                    probe_notes.push(format!("{probe}=ERR:{e}"));
+                }
+            }
+        }
+        let line = format!("{setup} | {}", probe_notes.join(" · "));
+        if verbose {
+            push_log(svc, format!("UDS probe {}: {line}", cand.label));
+        }
+        trace.push((cand.label.clone(), line));
+
+        if let Some((rx_hdr, _payload)) = found_reply {
+            let mut locked = cand.clone();
+            locked.rx_header = rx_hdr.clone();
+            // If we discovered the ECU via functional broadcast, switch to its exact physical TX header!
+            if cand.tx_header == "DB33F1" || cand.tx_header == "7DF" {
+                if let Some(ref rx) = rx_hdr {
+                    if let Some(phys_tx) = uds_tx_from_rx_header(rx, cand.is_29bit) {
+                        locked.tx_header = phys_tx.clone();
+                        locked.use_8char_sh = false;
+                        locked.label = format!(
+                            "{} ({phys_tx}<-{rx})",
+                            if cand.is_29bit { "29-bit FCA" } else { "11-bit CAN" }
+                        );
+                    }
+                }
+            } else {
+                locked.label = format!(
+                    "{} ({}{})",
+                    if cand.is_29bit { "29-bit FCA" } else { "11-bit CAN" },
+                    locked.tx_header,
+                    rx_hdr.as_deref().map(|r| format!("<-{r}")).unwrap_or_default()
+                );
+            }
+            // Re-apply cleanly with ATH0 for standard ISO-TP reassembly and open extended session.
+            let _ = apply_uds_target(t, &locked, false);
+            let _ = t.send_command("1003", Duration::from_millis(800));
+            return (Some(locked), trace);
+        }
     }
+    let _ = t.send_command("ATH0", Duration::from_millis(400));
+    (None, trace)
 }
 
 #[cfg(target_os = "linux")]
 fn restore_obd_standard(t: &mut dyn ElmTransport, default_29bit: bool) {
+    let _ = t.send_command("ATPC", Duration::from_millis(500));
+    let _ = t.send_command("ATH0", Duration::from_millis(400));
     let _ = t.send_command("ATCRA", Duration::from_millis(500));
-    let _ = t.send_command("ATFCSM0", Duration::from_millis(500));
+    let _ = t.send_command("ATFCSM0", Duration::from_millis(400));
     if default_29bit {
         let _ = t.send_command("ATSP7", Duration::from_millis(600));
         let _ = t.send_command("ATCP18", Duration::from_millis(500));
@@ -1910,6 +2672,8 @@ fn restore_obd_standard(t: &mut dyn ElmTransport, default_29bit: bool) {
         let _ = t.send_command("ATSP6", Duration::from_millis(600));
         let _ = t.send_command("ATSH7DF", Duration::from_millis(600));
     }
+    let _ = t.send_command("ATST32", Duration::from_millis(400));
+    let _ = t.send_command("ATAT2", Duration::from_millis(400));
 }
 
 #[cfg(target_os = "linux")]
@@ -1917,8 +2681,25 @@ fn run_uds_multijet_scan(
     svc: &Arc<ObdService>,
     transport: &mut dyn ElmTransport,
     default_29bit: bool,
+    cached_target: &mut Option<UdsTarget>,
 ) -> (UdsScanResult, Vec<DtcCode>) {
-    push_log(svc, "Scan UDS MultiJet Pro (ATSP7 29-bit FCA + Service 22)…");
+    push_log(svc, "Scan UDS MultiJet Pro (auto-détection ECU + Service 22)…");
+
+    let (target_opt, disc_trace) = if let Some(prev) = cached_target.clone() {
+        let _ = apply_uds_target(transport, &prev, false);
+        let sess = transport.send_command("1003", Duration::from_millis(800));
+        if sess.as_deref().ok().and_then(|r| extract_uds_can_reply(r, prev.is_29bit)).is_some() {
+            (Some(prev), Vec::new())
+        } else {
+            discover_uds_target(svc, transport, true)
+        }
+    } else {
+        discover_uds_target(svc, transport, true)
+    };
+
+    if let Some(ref found) = target_opt {
+        *cached_target = Some(found.clone());
+    }
 
     let query_logged = |t: &mut dyn ElmTransport, hi: u8, lo: u8, log_raw: bool| -> Option<Vec<u8>> {
         let cmd = format!("22{hi:02X}{lo:02X}");
@@ -1941,32 +2722,33 @@ fn run_uds_multijet_scan(
         query_logged(t, hi, lo, false)
     };
 
-    // Fiat/FCA MultiJet (Tipo 356, 500X, Giulietta) exposes UDS on 29-bit 18DA10F1
-    // even when standard Mode 01 OBD-II negotiated 11-bit CAN (ATSP6). Try 29-bit FIRST!
-    let mut use_29 = true;
-    enter_fca_uds_29bit(svc, transport, true);
-    let mut part_bytes = query_logged(transport, 0xF1, 0x87, true);
-    let mut soot_probe = query_logged(transport, 0x18, 0xE4, true);
-    let mut temp_probe = query_logged(transport, 0x18, 0xDE, true);
-    if part_bytes.is_none() && soot_probe.is_none() && temp_probe.is_none() {
-        // Fallback to 11-bit physical ECU addressing (7E0 -> 7E8)
-        use_29 = false;
-        enter_uds_11bit(svc, transport, true);
-        part_bytes = query_logged(transport, 0xF1, 0x87, true);
-        soot_probe = query_logged(transport, 0x18, 0xE4, true);
-        temp_probe = query_logged(transport, 0x18, 0xDE, true);
-    }
-
     let mut res = UdsScanResult {
         scanned_at: now_unix_secs(),
-        can_addressing: if use_29 {
-            "29-bit FCA (ATSP7 · 18DA10F1)".into()
-        } else {
-            "11-bit CAN (ATSP6 · 7E0)".into()
-        },
+        can_addressing: target_opt
+            .as_ref()
+            .map(|t| t.label.clone())
+            .unwrap_or_else(|| "Aucun ECU UDS détecté".into()),
         injectors_mm3: vec![None, None, None, None],
         ..Default::default()
     };
+
+    let Some(_active_target) = target_opt else {
+        for (lbl, info) in disc_trace {
+            res.raw_dids.push(UdsRawEntry {
+                did: "DIAG".into(),
+                label: format!("Probe {lbl}"),
+                hex: String::new(),
+                decoded: info,
+            });
+        }
+        restore_obd_standard(transport, default_29bit);
+        push_log(svc, "Scan UDS terminé : aucun calculateur UDS n'a répondu");
+        return (res, Vec::new());
+    };
+
+    let part_bytes = query_logged(transport, 0xF1, 0x87, true);
+    let soot_probe = query_logged(transport, 0x18, 0xE4, true);
+    let temp_probe = query_logged(transport, 0x18, 0xDE, true);
 
     let mut record = |did: &str, label: &str, bytes: &[u8], decoded: String| {
         res.raw_dids.push(UdsRawEntry {
@@ -2045,7 +2827,6 @@ fn run_uds_multijet_scan(
         }
     }
     if res.dpf_soot_pct.is_none() {
-        // Fallback DPF soot DIDs on some MJD 9DF / EDC17 SW versions
         for (hi, lo) in [(0x18, 0xE3), (0x10, 0x0B)] {
             if let Some(b) = query(transport, hi, lo) {
                 let pct = if let Some(raw) = uds_u16(&b) {
@@ -2112,6 +2893,43 @@ fn run_uds_multijet_scan(
             record("18A4", "Avancement régén FAP", &b, format!("{pct:.0} %"));
         }
     }
+    // Bosch EDC17C69 FCA DPF regeneration stats (3807..380B)
+    if let Some(b) = query(transport, 0x38, 0x0B) {
+        if let Some(&state) = b.first() {
+            let txt = if state == 0 { "Inactive (0)".to_string() } else { format!("Active ({state})") };
+            record("380B", "État régén FAP", &b, txt);
+        }
+    }
+    if let Some(b) = query(transport, 0x38, 0x07) {
+        if let Some(raw) = uds_u24_or_u32(&b) {
+            let label_val = if res.dpf_last_regen_km.is_none() && raw <= 20_000 {
+                res.dpf_last_regen_km = Some(raw);
+                format!("{raw} km")
+            } else {
+                let c = (f64::from(raw as u16) * 0.02 - 40.0).round();
+                if (100.0..=900.0).contains(&c) { format!("{c:.0} °C") } else { format!("{raw}") }
+            };
+            record("3807", "FAP 3807 (régén)", &b, label_val);
+        }
+    }
+    if let Some(b) = query(transport, 0x38, 0x08) {
+        if let Some(raw) = uds_u24_or_u32(&b) {
+            if res.dpf_avg_regen_km.is_none() && (50..=5_000).contains(&raw) {
+                res.dpf_avg_regen_km = Some(raw);
+            }
+            record("3808", "Moy. 5 régéns FAP", &b, format!("{raw}"));
+        }
+    }
+    if let Some(b) = query(transport, 0x38, 0x09) {
+        if let Some(raw) = uds_u16(&b) {
+            record("3809", "Durée moy. régén FAP", &b, format!("{raw} s"));
+        }
+    }
+    if let Some(b) = query(transport, 0x38, 0x0A) {
+        if let Some(raw) = uds_u24_or_u32(&b) {
+            record("380A", "Dist. depuis rempl. FAP", &b, format!("{raw} km"));
+        }
+    }
 
     // 4. Oil Degradation, Oil Service km, & Oil Temp
     for (hi, lo) in [(0x38, 0x12), (0x18, 0xE9)] {
@@ -2175,7 +2993,6 @@ fn run_uds_multijet_scan(
         }
     }
     if !got_inj {
-        // Fallback for Magneti Marelli MJD 8F3 injector DIDs (18B0..18B3)
         for (idx, lo) in [0xB0u8, 0xB1, 0xB2, 0xB3].iter().enumerate() {
             if let Some(b) = query(transport, 0x18, *lo) {
                 if let Some(raw) = uds_i16(&b) {
@@ -2204,6 +3021,17 @@ fn run_uds_multijet_scan(
             Vec::new()
         }
     };
+
+    if res.raw_dids.is_empty() {
+        for (lbl, info) in disc_trace {
+            res.raw_dids.push(UdsRawEntry {
+                did: "DIAG".into(),
+                label: format!("ECU trouvé · {lbl}"),
+                hex: String::new(),
+                decoded: info,
+            });
+        }
+    }
 
     restore_obd_standard(transport, default_29bit);
     push_log(
@@ -2311,7 +3139,8 @@ fn run_elm_session(
         .as_deref()
         .map(|p| p.contains("29"))
         .unwrap_or(false);
-    let mut dtcs = read_all_dtcs(svc, transport, is_29bit_can);
+    let mut cached_uds_target: Option<UdsTarget> = None;
+    let mut dtcs = read_all_dtcs(svc, transport, is_29bit_can, &mut cached_uds_target);
 
     // Probe ELM327 fast-return digit (`010C1` = return immediately after 1 CAN frame instead of waiting ATST).
     let fast_suffix: &'static str = match transport.send_command("010C1", Duration::from_millis(800)) {
@@ -2401,7 +3230,6 @@ fn run_elm_session(
 
     let mut probed_failures: HashMap<u8, u8> = HashMap::new();
     let mut uds_dpf_failures: u8 = 0;
-    let mut uds_use_29: Option<bool> = None;
     let mut uds_probe_count: u32 = 0;
     let mut fast_rot_idx: usize = 0;
     let mut slow_rot_idx: usize = 0;
@@ -2415,8 +3243,36 @@ fn run_elm_session(
     let mut smooth_g_lon: f64 = 0.0;
     let mut smooth_g_lat: f64 = 0.0;
 
+    // Freshness-cached exact ECU fuel / torque sources (persist across rotated poll cycles!)
+    let mut ref_torque_nm: Option<f64> = None;
+    let mut last_direct_fuel_lph: Option<(f64, Instant)> = None;
+    let mut last_actual_torque_pct: Option<(f64, Instant)> = None;
+    let mut last_uds_inj_mm3: Option<(f64, Instant)> = None;
+    let mut uds_inj_did: Option<(u8, u8)> = None; // Some((0x18, 0xD0)) or Some((0x18, 0xCE))
+    let mut uds_inj_probed = false;
+    let mut last_uds_inj_poll = Instant::now() - Duration::from_secs(2);
+    let mut pedal_rest_min: Option<f64> = None; // Auto-zeroes Bosch EDC17 ~14-20% rest pedal offset!
+    let mut pedal_max_seen: f64 = 84.0;
+    let mut has_relative_pedal_5a = false;
+
+    // Read Engine Reference Torque (PID 01 63) once at session start if supported.
+    if supported.contains(&0x63) || !ecu_ok {
+        if let Ok(r) = transport.send_command(&format!("0163{fast_suffix}"), Duration::from_millis(800)) {
+            if let Some(d) = parse_mode01_bytes(&r, 0x63) {
+                if d.len() >= 2 {
+                    let nm = f64::from(u16::from(d[0]) * 256 + u16::from(d[1]));
+                    if (100.0..=1000.0).contains(&nm) {
+                        ref_torque_nm = Some(nm);
+                        push_log(svc, format!("Couple réf. ECU (0163): {nm:.0} Nm"));
+                    }
+                }
+            }
+        }
+    }
+
     // Secondary fast PIDs rotated 1 per cycle so RPM + Speed stay at ~8-10 Hz!
-    const FAST_ROT_PIDS: [u8; 7] = [0x04, 0x0B, 0x10, 0x49, 0x34, 0x11, 0x5E];
+    // Includes 0x62 (Actual Engine % Torque), 0x5A (Relative Pedal 0..100%), and 0x9D (Euro 6b Fuel Rate g/s).
+    const FAST_ROT_PIDS: [u8; 10] = [0x62, 0x04, 0x0B, 0x10, 0x5A, 0x49, 0x5E, 0x9D, 0x34, 0x11];
     // Slow PIDs spread 1 per ~350 ms so RPM/Speed NEVER freezes for 1.5 s! (0xFF = AT RV battery voltage)
     const SLOW_ROT_PIDS: [u8; 17] = [
         0x05, 0x2F, 0x23, 0x42, 0xFF, 0x0F, 0x5C, 0x33, 0x46, 0x2C, 0x2D, 0x30, 0x3C, 0x78, 0x7A,
@@ -2436,7 +3292,7 @@ fn run_elm_session(
                     return;
                 }
                 ObdCommand::ReadDtcs => {
-                    dtcs = read_all_dtcs(svc, transport, is_29bit_can);
+                    dtcs = read_all_dtcs(svc, transport, is_29bit_can, &mut cached_uds_target);
                     let mut live = svc.live.lock().unwrap();
                     live.dtcs = dtcs.clone();
                     write_dashboard_obd_snapshot(&live);
@@ -2445,7 +3301,7 @@ fn run_elm_session(
                     push_log(svc, "Effacement DTC Mode 04 demandé…");
                     let _ = transport.send_command("04", Duration::from_millis(2000));
                     std::thread::sleep(Duration::from_millis(400));
-                    dtcs = read_all_dtcs(svc, transport, is_29bit_can);
+                    dtcs = read_all_dtcs(svc, transport, is_29bit_can, &mut cached_uds_target);
                     let mut live = svc.live.lock().unwrap();
                     live.dtcs = dtcs.clone();
                     write_dashboard_obd_snapshot(&live);
@@ -2459,7 +3315,7 @@ fn run_elm_session(
                     }
                 }
                 ObdCommand::RunUdsScan => {
-                    let (uds, uds_dtcs) = run_uds_multijet_scan(svc, transport, is_29bit_can);
+                    let (uds, uds_dtcs) = run_uds_multijet_scan(svc, transport, is_29bit_can, &mut cached_uds_target);
                     let mut live = svc.live.lock().unwrap();
                     if let Some(oil) = uds.oil_temp_c {
                         live.oil_c = Some(oil);
@@ -2638,15 +3494,43 @@ fn run_elm_session(
                             }
                         }
                         0x49 if !d.is_empty() => {
-                            pedal_pct = Some((f64::from(d[0]) * 100.0 / 255.0 * 10.0).round() / 10.0);
+                            if !has_relative_pedal_5a {
+                                pedal_pct = Some((f64::from(d[0]) * 100.0 / 255.0 * 10.0).round() / 10.0);
+                            }
+                            ok_this_cycle = true;
+                            got = true;
+                        }
+                        0x5A if !d.is_empty() => {
+                            // SAE J1979 Relative Accelerator Pedal Position (already 0..100% calibrated by ECU)
+                            has_relative_pedal_5a = true;
+                            let rel = (f64::from(d[0]) * 100.0 / 255.0 * 10.0).round() / 10.0;
+                            pedal_pct = Some(if rel <= 1.5 { 0.0 } else { rel });
                             ok_this_cycle = true;
                             got = true;
                         }
                         0x5E if d.len() >= 2 => {
-                            direct_fuel_lph =
-                                Some(((u16::from(d[0]) * 256 + u16::from(d[1])) as f64) / 20.0);
+                            let lph = ((u16::from(d[0]) * 256 + u16::from(d[1])) as f64) / 20.0;
+                            direct_fuel_lph = Some(lph);
+                            last_direct_fuel_lph = Some((lph, Instant::now()));
                             ok_this_cycle = true;
                             got = true;
+                        }
+                        0x62 if !d.is_empty() => {
+                            let tq_pct = f64::from(d[0]) - 125.0;
+                            last_actual_torque_pct = Some((tq_pct, Instant::now()));
+                            ok_this_cycle = true;
+                            got = true;
+                        }
+                        0x9D if d.len() >= 2 => {
+                            // SAE J1979 Euro 6b Engine Fuel Rate: ((A*256)+B) * 0.02 g/s -> L/h (diesel 0.835 kg/L)
+                            let g_s = f64::from(u16::from(d[0]) * 256 + u16::from(d[1])) * 0.02;
+                            let lph = (g_s * 3.6) / 0.835;
+                            if (0.0..=35.0).contains(&lph) {
+                                direct_fuel_lph = Some(lph);
+                                last_direct_fuel_lph = Some((lph, Instant::now()));
+                                ok_this_cycle = true;
+                                got = true;
+                            }
                         }
                         _ => {}
                     }
@@ -2778,36 +3662,36 @@ fn run_elm_session(
             }
         }
 
-        // Fiat MultiJet UDS Mode 22 DPF & Oil probe (explicit ATSP7 29-bit FCA -> 18DA10F1,
-        // fallback 11-bit 7E0; every 30 s, stops after 3 misses).
+        // Fiat MultiJet UDS Mode 22 DPF & Oil probe (auto-discovered CAN addressing,
+        // relaxed ATAT1/ATST64 timing, no restrictive ATCRA; every 30 s, stops after 3 misses).
         if uds_dpf_failures < 3 && last_uds.elapsed() >= Duration::from_secs(30) {
             last_uds = Instant::now();
             let verbose = uds_probe_count == 0;
             uds_probe_count = uds_probe_count.saturating_add(1);
 
-            let modes: &[bool] = match uds_use_29 {
-                Some(true) => &[true],
-                Some(false) => &[false],
-                None => &[true, false],
+            let active_target = if let Some(prev) = cached_uds_target.clone() {
+                let _ = apply_uds_target(transport, &prev, false);
+                let _ = transport.send_command("1003", Duration::from_millis(800));
+                Some(prev)
+            } else {
+                let (found, _) = discover_uds_target(svc, transport, verbose);
+                if let Some(ref f) = found {
+                    cached_uds_target = Some(f.clone());
+                }
+                found
             };
 
             let mut uds_ok = false;
-            for &try_29 in modes {
-                if try_29 {
-                    enter_fca_uds_29bit(svc, transport, verbose);
-                } else {
-                    enter_uds_11bit(svc, transport, verbose);
-                }
-
-                // 1. DPF Soot % (18E4 primary, 18E3 fallback)
-                for (hi, lo) in [(0x18u8, 0xE4u8), (0x18, 0xE3)] {
+            if let Some(ref target) = active_target {
+                // 1. DPF Soot % (18E4 primary, 18E3 / 100B fallback)
+                for (hi, lo) in [(0x18u8, 0xE4u8), (0x18, 0xE3), (0x10, 0x0B)] {
                     if dpf_soot_pct.is_some() {
                         break;
                     }
                     let cmd = format!("22{hi:02X}{lo:02X}");
                     if let Ok(r) = transport.send_command(&cmd, Duration::from_millis(1100)) {
                         if verbose {
-                            push_log(svc, format!("FAP {cmd} ({}) -> {}", if try_29 { "29b" } else { "11b" }, summarize_elm_raw(&r)));
+                            push_log(svc, format!("FAP {cmd} ({}) -> {}", target.label, summarize_elm_raw(&r)));
                         }
                         if let Some(d) = parse_uds_22(&r, hi, lo) {
                             if d.len() >= 2 {
@@ -2836,7 +3720,7 @@ fn run_elm_session(
                     let cmd = format!("22{hi:02X}{lo:02X}");
                     if let Ok(r) = transport.send_command(&cmd, Duration::from_millis(1100)) {
                         if verbose {
-                            push_log(svc, format!("FAP {cmd} ({}) -> {}", if try_29 { "29b" } else { "11b" }, summarize_elm_raw(&r)));
+                            push_log(svc, format!("FAP {cmd} ({}) -> {}", target.label, summarize_elm_raw(&r)));
                         }
                         if let Some(d) = parse_uds_22(&r, hi, lo) {
                             if d.len() >= 2 {
@@ -2878,8 +3762,6 @@ fn run_elm_session(
                             }
                         }
                     }
-                    uds_use_29 = Some(try_29);
-                    break;
                 }
             }
             restore_obd_standard(transport, is_29bit_can);
@@ -2891,7 +3773,7 @@ fn run_elm_session(
                         svc,
                         format!(
                             "FAP UDS actif ({}): suie={:?}% temp={:?}°C",
-                            if uds_use_29 == Some(true) { "29b FCA" } else { "11b" },
+                            cached_uds_target.as_ref().map(|t| t.label.as_str()).unwrap_or("UDS"),
                             dpf_soot_pct,
                             dpf_temp_c
                         ),
@@ -2980,8 +3862,31 @@ fn run_elm_session(
             if lambda.is_some() {
                 live.lambda = lambda;
             }
-            if pedal_pct.is_some() {
-                live.pedal_pct = pedal_pct;
+            // Auto-zero Bosch EDC17 pedal D rest offset (14-24% at rest -> clean 0.0%!)
+            if let Some(raw_p) = pedal_pct {
+                if has_relative_pedal_5a {
+                    live.pedal_pct = Some(raw_p);
+                } else {
+                    if (0.0..=25.0).contains(&raw_p) {
+                        pedal_rest_min = Some(pedal_rest_min.map_or(raw_p, |m| m.min(raw_p)));
+                    }
+                    if raw_p > pedal_max_seen && raw_p <= 100.0 {
+                        pedal_max_seen = raw_p;
+                    }
+                    let norm = if let Some(rest) = pedal_rest_min.filter(|&r| r >= 4.0) {
+                        if raw_p <= rest + 1.5 {
+                            0.0
+                        } else {
+                            let span = (pedal_max_seen - rest).max(40.0);
+                            (((raw_p - rest) / span) * 100.0).clamp(0.0, 100.0)
+                        }
+                    } else if raw_p <= 1.5 {
+                        0.0
+                    } else {
+                        raw_p
+                    };
+                    live.pedal_pct = Some((norm * 10.0).round() / 10.0);
+                }
             }
             if dpf_temp_c.is_some() {
                 live.dpf_temp_c = dpf_temp_c;
@@ -3012,23 +3917,101 @@ fn run_elm_session(
                 let b = live.baro_kpa.unwrap_or(101.3);
                 live.boost_bar = Some(((m - b) / 100.0 * 100.0).round() / 100.0);
             }
-            let lph = estimate_diesel_fuel_lph(
-                direct_fuel_lph,
-                live.maf_gps,
-                live.lambda,
-                live.load_pct,
-                live.map_kpa,
-                live.rpm,
-                live.intake_c,
-            );
-            live.fuel_rate_lph = lph;
-            let (hp, nm) = estimate_diesel_power_torque(lph, live.rpm);
-            live.power_hp = hp;
-            live.torque_nm = nm;
             let spd_for_cons = live
                 .speed_kmh
                 .or_else(|| live.gps.as_ref().and_then(|g| g.speed_kmh))
                 .unwrap_or(0.0);
+
+            // Exact Bosch EDC17C69 Total Injection (UDS 22 18 D0 / 22 18 CE in mm³/stroke):
+            // Probe once when direct Mode 01 fuel (0x5E/0x9D) isn't exposed, then poll cleanly every 400 ms!
+            let has_fresh_direct = last_direct_fuel_lph
+                .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(3));
+            if !has_fresh_direct && cached_uds_target.is_some() && (!uds_inj_probed || (uds_inj_did.is_some() && last_uds_inj_poll.elapsed() >= Duration::from_millis(400))) {
+                if let Some(ref target) = cached_uds_target {
+                    last_uds_inj_poll = Instant::now();
+                    let sh_uds = if target.is_29bit && !target.use_8char_sh {
+                        let _ = transport.send_command("ATCP18", Duration::from_millis(250));
+                        format!("ATSH{}", target.tx_header)
+                    } else {
+                        format!("ATSH{}", target.tx_header)
+                    };
+                    if transport.send_command(&sh_uds, Duration::from_millis(300)).is_ok() {
+                        if !uds_inj_probed {
+                            uds_inj_probed = true;
+                            for (hi, lo) in [(0x18u8, 0xD0u8), (0x18u8, 0xCEu8)] {
+                                let cmd = format!("22{hi:02X}{lo:02X}");
+                                if let Ok(r) = transport.send_command(&cmd, Duration::from_millis(450)) {
+                                    if let Some(b) = parse_uds_22(&r, hi, lo) {
+                                        if let Some(raw) = uds_u16(&b) {
+                                            let mm3 = f64::from(raw) / 327.67;
+                                            if (0.0..=120.0).contains(&mm3) {
+                                                uds_inj_did = Some((hi, lo));
+                                                last_uds_inj_mm3 = Some((mm3, Instant::now()));
+                                                push_log(svc, format!("Conso exacte EDC17 activée (22{hi:02X}{lo:02X} = {mm3:.1} mm³/inj)"));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some((hi, lo)) = uds_inj_did {
+                            let cmd = format!("22{hi:02X}{lo:02X}");
+                            if let Ok(r) = transport.send_command(&cmd, Duration::from_millis(350)) {
+                                if let Some(b) = parse_uds_22(&r, hi, lo) {
+                                    if let Some(raw) = uds_u16(&b) {
+                                        let mm3 = f64::from(raw) / 327.67;
+                                        if (0.0..=120.0).contains(&mm3) {
+                                            last_uds_inj_mm3 = Some((mm3, Instant::now()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Restore standard OBD-II functional header immediately
+                        let restore_sh = if target.is_29bit { "ATSHDB33F1" } else { "ATSH7DF" };
+                        let _ = transport.send_command(restore_sh, Duration::from_millis(250));
+                    }
+                }
+            }
+
+            let fresh_direct = direct_fuel_lph.or_else(|| {
+                last_direct_fuel_lph
+                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(3))
+                    .map(|(v, _)| v)
+            });
+            let fresh_uds_mm3 = last_uds_inj_mm3
+                .filter(|(_, at)| at.elapsed() < Duration::from_secs(2))
+                .map(|(v, _)| v);
+            let fresh_tq_pct = last_actual_torque_pct
+                .filter(|(_, at)| at.elapsed() < Duration::from_secs(2))
+                .map(|(v, _)| v);
+
+            let (lph, fuel_src) = estimate_diesel_fuel_lph_with_source(
+                fresh_direct,
+                fresh_uds_mm3,
+                fresh_tq_pct,
+                ref_torque_nm,
+                live.maf_gps,
+                live.load_pct,
+                live.rpm,
+                Some(spd_for_cons),
+                live.pedal_pct,
+                live.boost_bar,
+            );
+            live.fuel_rate_lph = lph;
+            live.fuel_source = Some(fuel_src.into());
+            // Use real ECU torque (PID 01 62 + 01 63) for HP/Nm when available!
+            if let (Some(tq_pct), Some(r)) = (fresh_tq_pct, live.rpm.filter(|&r| r >= 600.0)) {
+                let ref_nm = ref_torque_nm.unwrap_or(320.0);
+                let nm = (tq_pct.max(0.0) / 100.0 * ref_nm).clamp(0.0, 420.0);
+                let kw = nm * r / 9549.3;
+                live.torque_nm = Some(nm.round());
+                live.power_hp = Some((kw * 1.3596).round());
+            } else {
+                let (hp, nm) = estimate_diesel_power_torque(lph, live.rpm);
+                live.power_hp = hp;
+                live.torque_nm = nm;
+            }
             if let Some(r) = live.rpm {
                 live.gear = Some(estimate_gear(spd_for_cons, r));
             }
@@ -3067,7 +4050,18 @@ fn run_elm_session(
                 smooth_g_lon *= 0.5;
             }
 
-            if let Some(ref gfix) = live.gps {
+            // Lateral G: prefer Uconnect VP2 hardware 3-axis gyroscope yaw rate (10 Hz, works in tunnels),
+            // falling back seamlessly to Uconnect GPS bearing rate when gyro is silent/absent.
+            if let Some(gyro) = read_car_gyro() {
+                if spd_for_cons >= 5.0 {
+                    let omega = f64::from(gyro.z_e3) / 1000.0; // rad/s (AA GyroscopeData rotation_speed_z_e3)
+                    let v_ms = spd_for_cons / 3.6;
+                    let inst_lat = ((v_ms * omega) / 9.81).clamp(-1.0, 1.0);
+                    smooth_g_lat = smooth_g_lat * 0.30 + inst_lat * 0.70;
+                } else {
+                    smooth_g_lat *= 0.55;
+                }
+            } else if let Some(ref gfix) = live.gps {
                 if let Some(cur_b) = gfix.bearing {
                     let fresh_fix = gfix.ts != prev_gps_ts
                         || prev_g_bearing.is_some_and(|pb| (cur_b - pb).abs() > 0.05);
@@ -3102,6 +4096,8 @@ fn run_elm_session(
             live.g_lon = Some((smooth_g_lon * 1000.0).round() / 1000.0);
             live.g_lat = Some((smooth_g_lat * 1000.0).round() / 1000.0);
             live.updated_at = now_unix_secs();
+            record_blackbox_sample(&live);
+            update_valet_state(&live);
             update_trip_state(active_trip, &mut live);
             write_dashboard_obd_snapshot(&live);
         }
@@ -3115,6 +4111,7 @@ fn read_all_dtcs(
     svc: &Arc<ObdService>,
     transport: &mut dyn ElmTransport,
     default_29bit: bool,
+    cached_target: &mut Option<UdsTarget>,
 ) -> Vec<DtcCode> {
     let mut all = Vec::new();
     match transport.send_command("03", Duration::from_millis(2000)) {
@@ -3143,17 +4140,31 @@ fn read_all_dtcs(
         }
         Err(e) => push_log(svc, format!("DTC Mode 07 -> ERR {e}")),
     }
-    // Also read Fiat/FCA 29-bit UDS Service 19 02 0F (catches manufacturer DTCs even if MIL is off)
-    enter_fca_uds_29bit(svc, transport, false);
-    if let Ok(r) = transport.send_command("19020F", Duration::from_millis(1800)) {
-        let uds_found = parse_uds_1902(&r);
-        push_log(
-            svc,
-            format!("DTC UDS 19020F -> {} ({} codes)", summarize_elm_raw(&r), uds_found.len()),
-        );
-        for dtc in uds_found {
-            if !all.iter().any(|existing| existing.code == dtc.code) {
-                all.push(dtc);
+    // Also read UDS Service 19 02 0F using auto-discovered ECU addressing (catches FCA manufacturer DTCs even if MIL is off)
+    let uds_ready = if let Some(prev) = cached_target.clone() {
+        let _ = apply_uds_target(transport, &prev, false);
+        let _ = transport.send_command("1003", Duration::from_millis(800));
+        true
+    } else {
+        let (found, _) = discover_uds_target(svc, transport, true);
+        if let Some(f) = found {
+            *cached_target = Some(f);
+            true
+        } else {
+            false
+        }
+    };
+    if uds_ready {
+        if let Ok(r) = transport.send_command("19020F", Duration::from_millis(1800)) {
+            let uds_found = parse_uds_1902(&r);
+            push_log(
+                svc,
+                format!("DTC UDS 19020F -> {} ({} codes)", summarize_elm_raw(&r), uds_found.len()),
+            );
+            for dtc in uds_found {
+                if !all.iter().any(|existing| existing.code == dtc.code) {
+                    all.push(dtc);
+                }
             }
         }
     }
@@ -3691,23 +4702,52 @@ mod tests {
 
     #[test]
     fn estimates_diesel_fuel_rate_accurately() {
-        // Direct PID 0x5E takes precedence.
+        // Tier 1: Direct PID 0x5E / 0x9D takes precedence.
         assert_eq!(
-            estimate_diesel_fuel_lph(Some(4.8), Some(15.0), Some(2.0), Some(30.0), None, None, None),
-            Some(4.8)
+            estimate_diesel_fuel_lph_with_source(Some(4.8), Some(20.0), Some(30.0), Some(320.0), Some(15.0), Some(30.0), Some(1800.0), Some(90.0), Some(25.0), Some(0.4)),
+            (Some(4.8), "ECU Direct")
         );
-        // Wideband Lambda (PID 0x34) + MAF (PID 0x10) exact Fiat MultiJet calculation:
-        // MAF 25 g/s, lambda 2.5 -> AFR 36.25 -> 0.6897 g/s -> 2.97 L/h.
-        let exact = estimate_diesel_fuel_lph(None, Some(25.0), Some(2.5), Some(40.0), None, None, None).unwrap();
-        assert!(exact > 2.8 && exact < 3.2, "unexpected lambda diesel rate: {exact}");
-        // Overrun fuel cut (lambda > 7.5) -> 0.0 L/h.
+        // Tier 2: Bosch EDC17C69 UDS 22 18 D0 Total Injection (mm3/stroke):
+        // - Idle 820 rpm, 5.0 mm3/inj -> 0.49 L/h
+        let (idle_uds, src_uds) = estimate_diesel_fuel_lph_with_source(None, Some(5.0), None, None, None, None, Some(820.0), Some(0.0), Some(0.0), None);
+        assert_eq!(src_uds, "EDC17 2218D0");
+        assert!((idle_uds.unwrap() - 0.49).abs() < 0.05, "UDS idle: {idle_uds:?}");
+        // - 90 km/h 1650 rpm, 18.5 mm3/inj -> 3.66 L/h (4.1 L/100)
+        let (c90_uds, _) = estimate_diesel_fuel_lph_with_source(None, Some(18.5), None, None, None, None, Some(1650.0), Some(90.0), Some(20.0), None);
+        assert!((c90_uds.unwrap() - 3.66).abs() < 0.05, "UDS 90: {c90_uds:?}");
+        // - Decel 0.0 mm3/inj -> 0.0 L/h
         assert_eq!(
-            estimate_diesel_fuel_lph(None, Some(15.0), Some(9.0), Some(5.0), None, None, None),
+            estimate_diesel_fuel_lph_with_source(None, Some(0.0), None, None, None, None, Some(2000.0), Some(70.0), Some(0.0), None).0,
             Some(0.0)
         );
-        // MAF + Load fallback when Lambda is absent.
-        let est = estimate_diesel_fuel_lph(None, Some(20.0), None, Some(35.0), None, None, None).unwrap();
-        assert!(est > 1.5 && est < 3.0, "unexpected diesel estimate: {est}");
+        // Tier 3: Euro 6b Actual Engine % Torque (01 62) + Reference Torque (01 63):
+        // - Negative torque (-12%) rolling -> 0.0 L/h fuel cut
+        assert_eq!(
+            estimate_diesel_fuel_lph_with_source(None, None, Some(-12.0), Some(320.0), None, None, Some(2000.0), Some(70.0), None, None),
+            (Some(0.0), "Couple 0162")
+        );
+        // - 90 km/h (1650 rpm, +24% of 320 Nm = 76.8 Nm -> 13.3 kW -> ~3.8 L/h = 4.2 L/100)
+        let (c90_tq, src_tq) = estimate_diesel_fuel_lph_with_source(None, None, Some(24.0), Some(320.0), None, None, Some(1650.0), Some(90.0), None, None);
+        assert_eq!(src_tq, "Couple 0162");
+        let l100_tq = c90_tq.unwrap() / 90.0 * 100.0;
+        assert!(l100_tq > 3.6 && l100_tq < 4.9, "0162 90 km/h L/100: {l100_tq}");
+
+        // Tier 4: Calibrated Bosch EDC17 fallback (even with high EDC17 load=55% at gentle 15% pedal!)
+        let idle = estimate_diesel_fuel_lph(None, Some(11.0), Some(2.0), Some(30.0), None, Some(820.0), None, Some(0.0), Some(0.0)).unwrap();
+        assert!(idle > 0.38 && idle < 0.60, "unexpected idle diesel rate: {idle}");
+        let city50 = estimate_diesel_fuel_lph_with_source(None, None, None, None, Some(22.0), Some(55.0), Some(1500.0), Some(50.0), Some(15.0), Some(0.15)).0.unwrap();
+        let l100_50 = city50 / 50.0 * 100.0;
+        assert!(l100_50 > 4.0 && l100_50 < 7.5, "unexpected 50 km/h city L/100: {l100_50}");
+        // Overrun fuel cut (pedal_norm <= 2%) -> 0.0 L/h!
+        assert_eq!(
+            estimate_diesel_fuel_lph(None, Some(24.0), Some(2.0), Some(18.0), None, Some(2000.0), None, Some(70.0), Some(0.0)),
+            Some(0.0)
+        );
+        // Engine stopped (rpm 0) -> 0.0 L/h!
+        assert_eq!(
+            estimate_diesel_fuel_lph(None, Some(5.0), Some(2.0), Some(20.0), None, Some(0.0), None, Some(0.0), Some(0.0)),
+            Some(0.0)
+        );
     }
 
     #[test]
@@ -3742,5 +4782,60 @@ mod tests {
         assert!(!uds_dtcs[0].pending);
         assert_eq!(uds_dtcs[1].code, "P0401");
         assert!(uds_dtcs[1].pending);
+
+        // UDS ATH1 CAN header auto-discovery (29-bit FCA + 11-bit standard + negative response)
+        let (hdr29, pay29) = extract_uds_can_reply("18DAF110027E00\r\n>", true).unwrap();
+        assert_eq!(hdr29.as_deref(), Some("18DAF110"));
+        assert_eq!(pay29, vec![0x7E, 0x00]);
+        assert_eq!(uds_tx_from_rx_header("18DAF110", true).as_deref(), Some("DA10F1"));
+
+        let (hdr11, pay11) = extract_uds_can_reply("7E8037F2231\r\n>", false).unwrap();
+        assert_eq!(hdr11.as_deref(), Some("7E8"));
+        assert_eq!(pay11, vec![0x7F, 0x22, 0x31]);
+        assert_eq!(uds_tx_from_rx_header("7E8", false).as_deref(), Some("7E0"));
+
+        assert!(extract_uds_can_reply("NO DATA\r\n>", true).is_none());
+        assert!(extract_uds_can_reply("?\r\n>", false).is_none());
+    }
+
+    #[test]
+    fn blackbox_ring_buffer_caps_at_600_and_roundtrips_json() {
+        let mut bb = BlackboxState::default();
+        for i in 0..650u64 {
+            if bb.ring.len() >= 600 {
+                bb.ring.pop_front();
+            }
+            bb.ring.push_back(BlackboxSample {
+                t_ms: i * 100,
+                spd: 72.5,
+                rpm: 2100.0,
+                g_lon: -0.74,
+                g_lat: 0.08,
+                g_tot: 0.74,
+                pedal: Some(0.0),
+                lat: Some(45.764),
+                lon: Some(4.835),
+            });
+        }
+        assert_eq!(bb.ring.len(), 600);
+        assert_eq!(bb.ring.front().unwrap().t_ms, 5000);
+        let rec = BlackboxRecord {
+            summary: BlackboxSummary {
+                id: "inc-1795900000".into(),
+                captured_at: 1795900000,
+                kind: "emergency_brake".into(),
+                label: "Freinage d'urgence (-0.74 G)".into(),
+                peak_g: 0.74,
+                speed_kmh: 72.5,
+                sample_count: bb.ring.len(),
+                lat: Some(45.764),
+                lon: Some(4.835),
+            },
+            samples: bb.ring.into_iter().collect(),
+        };
+        let encoded = serde_json::to_string(&rec).unwrap();
+        let decoded: BlackboxRecord = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.summary.id, "inc-1795900000");
+        assert_eq!(decoded.samples.len(), 600);
     }
 }

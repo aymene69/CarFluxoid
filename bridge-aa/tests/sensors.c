@@ -138,9 +138,44 @@ int main(void){
  }
  assert(saw_song&&saw_artist&&saw_album);
 
+ /* Alert / System audio sink (type=2) discovery on ch=6 (16 kHz mono). */
+ const unsigned char alert_sdr[]={
+  0x0a,0x11, 0x08,0x06, 0x1a,0x0d, 0x08,0x01, 0x10,0x02, 0x1a,0x07, 0x08,0x80,0x7d, 0x10,0x10, 0x18,0x01,
+ };
+ assert(find_alert_audio(alert_sdr,sizeof alert_sdr)==6);
+ assert(alert_rate==16000&&alert_channels==1);
+
+ /* GyroscopeData (field 20 = tag (20<<3)|2 = 0xa2 0x01): z_e3 = 250 -> writes .gyro.json. */
+ const unsigned char gyro_batch[]={0xa2,0x01, 0x07, 0x08,10, 0x10,20, 0x18,0xfa,0x01};
+ parse_sensor_batch(gyro_batch,sizeof gyro_batch);
+ char gyro_path[96];
+ snprintf(gyro_path,sizeof gyro_path,"%s.gyro.json",bridge);
+ FILE *gf=fopen(gyro_path,"r");assert(gf);
+ char gbuf[128]={0};size_t gn=fread(gbuf,1,sizeof gbuf-1,gf);fclose(gf);
+ assert(gn>0&&strstr(gbuf,"\"z_e3\":250")!=NULL);
+ unlink(gyro_path);
+
+ /* 3.5" Cluster 3-page exclusive OBD title (ONLY `song` displays on 2 lines max <=28 chars; NO Turbo, NO L/100, NO broken FAP). */
+ char c_song[64],c_artist[64],c_album[64];
+ const char *sample_obd="{\"connected\":true,\"boost_bar\":0.85,\"power_hp\":96,\"torque_nm\":265,\"rail_bar\":920,\"battery_v\":14.2,\"coolant_c\":89,\"egr_pct\":12,\"fuel_used_l\":0.96,\"alt_m\":245,\"eco_score\":86,\"fuel_l_per_100km\":5.4}";
+ const char *sample_info="{\"weather_temp_c\":14,\"rain_prob_pct\":15,\"fuel_price_eur\":1.69}";
+ /* Page 1: Engine health */
+ format_cluster_obd_page(1,sample_obd,sample_info,c_song,c_artist,c_album);
+ assert(strstr(c_song,"Eau 89C")!=NULL&&strstr(c_song,"14.2V")!=NULL&&strstr(c_song,"EGR 12%")!=NULL);
+ assert(strstr(c_song,"TURBO")==NULL&&strstr(c_song,"L/100")==NULL&&strstr(c_song,"FAP")==NULL&&strlen(c_song)<=28);
+ /* Page 1 cold engine */
+ format_cluster_obd_page(1,"{\"connected\":true,\"coolant_c\":52,\"battery_v\":14.3,\"egr_pct\":18}",sample_info,c_song,c_artist,c_album);
+ assert(strstr(c_song,"FROID 52C")!=NULL&&strstr(c_song,"14.3V")!=NULL&&strlen(c_song)<=28);
+ /* Page 2: Trip cost + Altitude + Weather */
+ format_cluster_obd_page(2,sample_obd,sample_info,c_song,c_artist,c_album);
+ assert(strstr(c_song,"1.62E")!=NULL&&strstr(c_song,"Alt 245m")!=NULL&&strstr(c_song,"14C")!=NULL&&strlen(c_song)<=28);
+ /* Page 3: Power + Torque + Eco */
+ format_cluster_obd_page(3,sample_obd,sample_info,c_song,c_artist,c_album);
+ assert(strstr(c_song,"96ch")!=NULL&&strstr(c_song,"265Nm")!=NULL&&strstr(c_song,"Eco 86")!=NULL&&strlen(c_song)<=28);
+
  close(receiver);
  unlink(address.sun_path);
  unlink(night_path);
- puts("Sensors, guidance audio, Bluetooth MAC and NowPlaying metadata: PASS");
+ puts("Sensors, guidance/alert audio, gyro, 3.5 cluster OBD and NowPlaying metadata: PASS");
  return 0;
 }

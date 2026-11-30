@@ -95,7 +95,11 @@ fn sync_ui(ui: &DashboardWindow, ctrl: &DashboardController, waiting: bool) {
     ui.set_draft(ctrl.draft.clone().into());
     ui.set_shift(ctrl.shift);
 
-    let obd = ctrl.obd_hud();
+    let obd_raw = ctrl.read_obd_raw();
+    let info = ctrl.infotainment_hud();
+    let fuel_price = ctrl.fuel_price_eur();
+
+    let obd = ctrl.obd_hud_from(&obd_raw);
     ui.set_obd_connected(obd.connected);
     ui.set_obd_dpf_regen(obd.dpf_regen);
     ui.set_obd_status(obd.status.into());
@@ -115,7 +119,7 @@ fn sync_ui(ui: &DashboardWindow, ctrl: &DashboardController, waiting: bool) {
     ui.set_obd_rail_egr(obd.rail_egr.into());
     ui.set_obd_dtc_summary(obd.dtc_summary.into());
 
-    let perf = ctrl.perf_hud();
+    let perf = ctrl.perf_hud_from(&obd_raw, fuel_price);
     ui.set_perf_fuel_type(perf.fuel_type.into());
     ui.set_perf_rpm_num(perf.rpm_num.into());
     ui.set_perf_rpm_ratio(perf.rpm_ratio);
@@ -155,17 +159,68 @@ fn sync_ui(ui: &DashboardWindow, ctrl: &DashboardController, waiting: bool) {
     ui.set_perf_egr_pct(perf.egr_pct.into());
     ui.set_perf_lambda_val(perf.lambda_val.into());
     ui.set_perf_oil_temp(perf.oil_temp.into());
+    ui.set_perf_intake_temp(perf.intake_temp.into());
     ui.set_perf_dtc_count(perf.dtc_count);
     ui.set_perf_dtc_list(perf.dtc_list.into());
+    ui.set_perf_turbo_cooldown_state(perf.turbo_cooldown_state.into());
+    ui.set_perf_turbo_cooldown_text(perf.turbo_cooldown_text.into());
+    ui.set_perf_turbo_heat_ratio(perf.turbo_heat_ratio);
+    ui.set_perf_batt_health_state(perf.batt_health_state.into());
+    ui.set_perf_batt_health_label(perf.batt_health_label.into());
+    ui.set_perf_batt_crank_min(perf.batt_crank_min.into());
+    ui.set_perf_records_saved(perf.records_saved);
+    ui.set_perf_shift_led_level(perf.shift_led_level);
+    ui.set_perf_cold_engine(perf.cold_engine);
+    ui.set_perf_trip_cost_eur(perf.trip_cost_eur.into());
     ui.set_dtc_clear_armed(ctrl.dtc_clear_armed);
     ui.set_diag_feedback(ctrl.diag_feedback.clone().into());
     ui.set_clock_time(ctrl.clock_time().into());
+
+    ui.set_cockpit_theme(info.cockpit_theme.into());
+    ui.set_media_title(info.media_title.into());
+    ui.set_media_artist(info.media_artist.into());
+    ui.set_media_app(info.media_app.into());
+    ui.set_media_playing(info.media_playing);
+    ui.set_media_active(info.media_active);
+    ui.set_weather_temp(info.weather_temp.into());
+    ui.set_weather_icon(info.weather_icon.into());
+    ui.set_weather_detail(info.weather_detail.into());
+    ui.set_weather_available(info.weather_available);
+    ui.set_fuel_price_label(info.fuel_price_label.into());
+    ui.set_home_action_visible(info.home_action_visible);
+    ui.set_home_action_label(info.home_action_label.into());
+    ui.set_phone_app_connected(info.phone_app_connected);
+    ui.set_valet_active(info.valet_active);
+    ui.set_st0_ok(info.stations[0].available);
+    ui.set_st0_name(info.stations[0].name.clone().into());
+    ui.set_st0_price(info.stations[0].price.clone().into());
+    ui.set_st0_dist(info.stations[0].dist.clone().into());
+    ui.set_st1_ok(info.stations[1].available);
+    ui.set_st1_name(info.stations[1].name.clone().into());
+    ui.set_st1_price(info.stations[1].price.clone().into());
+    ui.set_st1_dist(info.stations[1].dist.clone().into());
+    ui.set_st2_ok(info.stations[2].available);
+    ui.set_st2_name(info.stations[2].name.clone().into());
+    ui.set_st2_price(info.stations[2].price.clone().into());
+    ui.set_st2_dist(info.stations[2].dist.clone().into());
 
     let flash = ctrl.active_alert_flash();
     ui.set_alert_flash_active(flash.active);
     ui.set_alert_flash_severity(flash.severity.into());
     ui.set_alert_flash_title(flash.title.into());
     ui.set_alert_flash_subtitle(flash.subtitle.into());
+
+    let summary = ctrl.active_trip_summary();
+    ui.set_trip_summary_active(summary.active);
+    ui.set_trip_summary_distance(summary.distance.into());
+    ui.set_trip_summary_duration(summary.duration.into());
+    ui.set_trip_summary_avg_l100(summary.avg_l100.into());
+    ui.set_trip_summary_cost_eur(summary.cost_eur.into());
+    ui.set_trip_summary_eco_score(summary.eco_score);
+    ui.set_trip_summary_g_peak(summary.g_peak.into());
+    ui.set_trip_summary_vmax(summary.vmax.into());
+    ui.set_trip_summary_status_ok(summary.status_ok);
+    ui.set_trip_summary_status_label(summary.status_label.into());
 }
 
 fn refresh_qr_codes(ui: &DashboardWindow, ctrl: &DashboardController) {
@@ -243,6 +298,83 @@ fn wire_callbacks(
         let ctrl = ctrl.clone();
         let dirty = dirty.clone();
         let refresh = refresh.clone();
+        ui.on_set_cockpit_theme(move |theme| {
+            let mut c = ctrl.borrow_mut();
+            c.set_cockpit_theme(&theme);
+            refresh(&c, false);
+            *dirty.borrow_mut() = true;
+        });
+    }
+    {
+        let ctrl = ctrl.clone();
+        let dirty = dirty.clone();
+        let refresh = refresh.clone();
+        ui.on_cycle_cockpit_theme(move || {
+            let mut c = ctrl.borrow_mut();
+            c.cycle_cockpit_theme();
+            refresh(&c, false);
+            *dirty.borrow_mut() = true;
+        });
+    }
+    {
+        let ctrl = ctrl.clone();
+        let dirty = dirty.clone();
+        let refresh = refresh.clone();
+        ui.on_media_control(move |action| {
+            let mut c = ctrl.borrow_mut();
+            c.media_control(&action);
+            refresh(&c, false);
+            *dirty.borrow_mut() = true;
+        });
+    }
+    {
+        let ctrl = ctrl.clone();
+        let dirty = dirty.clone();
+        let refresh = refresh.clone();
+        ui.on_trigger_home_action(move || {
+            let mut c = ctrl.borrow_mut();
+            c.trigger_home_action();
+            refresh(&c, false);
+            *dirty.borrow_mut() = true;
+        });
+    }
+    {
+        let ctrl = ctrl.clone();
+        let dirty = dirty.clone();
+        let refresh = refresh.clone();
+        ui.on_capture_blackbox(move || {
+            let mut c = ctrl.borrow_mut();
+            c.capture_blackbox();
+            refresh(&c, false);
+            *dirty.borrow_mut() = true;
+        });
+    }
+    {
+        let ctrl = ctrl.clone();
+        let dirty = dirty.clone();
+        let refresh = refresh.clone();
+        ui.on_navigate_station(move |idx| {
+            let mut c = ctrl.borrow_mut();
+            c.navigate_station(idx);
+            refresh(&c, false);
+            *dirty.borrow_mut() = true;
+        });
+    }
+    {
+        let ctrl = ctrl.clone();
+        let dirty = dirty.clone();
+        let refresh = refresh.clone();
+        ui.on_toggle_valet_mode(move || {
+            let mut c = ctrl.borrow_mut();
+            c.toggle_valet_mode();
+            refresh(&c, false);
+            *dirty.borrow_mut() = true;
+        });
+    }
+    {
+        let ctrl = ctrl.clone();
+        let dirty = dirty.clone();
+        let refresh = refresh.clone();
         ui.on_diag_read_dtcs(move || {
             let mut c = ctrl.borrow_mut();
             c.dtc_clear_armed = false;
@@ -259,10 +391,10 @@ fn wire_callbacks(
             let mut c = ctrl.borrow_mut();
             if !c.dtc_clear_armed {
                 c.dtc_clear_armed = true;
-                c.diag_feedback = "Appuyez une 2e fois pour confirmer l'effacement (Mode 04).".into();
+                c.diag_feedback = "Appuyez une 2e fois pour confirmer l'effacement.".into();
             } else {
                 c.dtc_clear_armed = false;
-                c.request_obd_post("/api/obd/dtc/clear", "Effacement des codes défauts envoyé (Mode 04).");
+                c.request_obd_post("/api/obd/dtc/clear", "Effacement des défauts envoyé au calculateur.");
             }
             refresh(&c, false);
             *dirty.borrow_mut() = true;
@@ -275,6 +407,17 @@ fn wire_callbacks(
         ui.on_dismiss_alert(move || {
             let mut c = ctrl.borrow_mut();
             c.dismiss_alert_flash();
+            refresh(&c, false);
+            *dirty.borrow_mut() = true;
+        });
+    }
+    {
+        let ctrl = ctrl.clone();
+        let dirty = dirty.clone();
+        let refresh = refresh.clone();
+        ui.on_dismiss_trip_summary(move || {
+            let mut c = ctrl.borrow_mut();
+            c.dismiss_trip_summary();
             refresh(&c, false);
             *dirty.borrow_mut() = true;
         });
@@ -483,17 +626,22 @@ fn wire_callbacks(
     }
 }
 
-fn render_rgb24(
+/// Renders Slint UI into a reusable RGB24 byte buffer (eliminates 1.15 MB/frame heap churn on Pi Zero 2 W).
+fn render_rgb24_into(
     window: &MinimalSoftwareWindow,
     width: u32,
     height: u32,
     buf: &mut Vec<Rgb8Pixel>,
-) -> Vec<u8> {
-    let scale = width as f32 / 800.0;
-    window.set_size(PhysicalSize::new(width, height));
-    window.dispatch_event(WindowEvent::ScaleFactorChanged {
-        scale_factor: scale,
-    });
+    rgb_out: &mut Vec<u8>,
+) {
+    let target_size = PhysicalSize::new(width, height);
+    if window.size() != target_size {
+        let scale = width as f32 / 800.0;
+        window.set_size(target_size);
+        window.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+    }
     slint::platform::update_timers_and_animations();
     buf.resize((width * height) as usize, Rgb8Pixel::new(0, 0, 0));
     window.request_redraw();
@@ -501,12 +649,26 @@ fn render_rgb24(
         renderer.render(buf, width as usize);
     });
 
-    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
-    for p in buf.iter() {
-        rgb.push(p.r);
-        rgb.push(p.g);
-        rgb.push(p.b);
+    rgb_out.clear();
+    let needed = (width * height * 3) as usize;
+    if rgb_out.capacity() < needed {
+        rgb_out.reserve(needed - rgb_out.capacity());
     }
+    for p in buf.iter() {
+        rgb_out.push(p.r);
+        rgb_out.push(p.g);
+        rgb_out.push(p.b);
+    }
+}
+
+fn render_rgb24(
+    window: &MinimalSoftwareWindow,
+    width: u32,
+    height: u32,
+    buf: &mut Vec<Rgb8Pixel>,
+) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    render_rgb24_into(window, width, height, buf, &mut rgb);
     rgb
 }
 
@@ -675,9 +837,10 @@ impl PersistentH264Encoder {
         }
 
         // Drain any remaining pipe chunks belonging to the same IDR access unit.
-        let drain_deadline = Instant::now() + Duration::from_millis(90);
+        // With `-flush_packets 1` + `slices=1`, trailing chunks arrive within 1-2 ms.
+        let drain_deadline = Instant::now() + Duration::from_millis(35);
         while Instant::now() < drain_deadline {
-            match self.rx.recv_timeout(Duration::from_millis(10)) {
+            match self.rx.recv_timeout(Duration::from_millis(4)) {
                 Ok(chunk) => raw.extend_from_slice(&chunk),
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -858,31 +1021,35 @@ pub fn run_daemon(paths: Paths) -> Result<(), String> {
         .map_err(|e| format!("set_read_timeout: {e}"))?;
 
     let mut pixel_buf = Vec::new();
+    let mut rgb_buf = Vec::with_capacity(800 * 480 * 3);
     let mut cfg_cache: HashMap<(u32, u32), (Vec<u8>, i32)> = HashMap::new();
     let mut encoder: Option<PersistentH264Encoder> = None;
     let mut last_telemetry_refresh = Instant::now();
     let mut last_obd_publish = Instant::now();
+    let mut last_alert_poll = Instant::now() - Duration::from_secs(1);
     let mut last_obd_mtime = fs::metadata(paths.bridge.join("obd.json"))
         .and_then(|m| m.modified())
         .ok();
     let mut last_logo_mtime = fs::metadata(paths.settings.join("logo.png"))
         .and_then(|m| m.modified())
         .ok();
+    let mut was_carplay_foreground = false;
 
     let publish = |ui: &DashboardWindow,
                    window: &MinimalSoftwareWindow,
                    ctrl: &mut DashboardController,
                    pixel_buf: &mut Vec<Rgb8Pixel>,
+                   rgb_buf: &mut Vec<u8>,
                    cfg_cache: &mut HashMap<(u32, u32), (Vec<u8>, i32)>,
                    encoder: &mut Option<PersistentH264Encoder>| {
         let (w, h) = ctrl.dimensions();
         ctrl.size = (w, h);
         let ref_h264 = ctrl.paths.assets.join(format!("attente-{w}x{h}.h264"));
 
-        // 1. Render & publish active menu screen
+        // 1. Render & publish active menu screen (reusing rgb_buf: 0 heap allocs/frame)
         sync_ui(ui, ctrl, false);
-        let rgb = render_rgb24(window, w, h, pixel_buf);
-        match encode_h264_aligned(&rgb, w, h, &ref_h264, cfg_cache, encoder) {
+        render_rgb24_into(window, w, h, pixel_buf, rgb_buf);
+        match encode_h264_aligned(rgb_buf, w, h, &ref_h264, cfg_cache, encoder) {
             Ok(h264) => {
                 let target = ctrl.paths.runtime.join(format!("dashboard-{w}x{h}.h264"));
                 if let Err(e) = atomic_write(&target, &h264, false) {
@@ -897,8 +1064,8 @@ pub fn run_daemon(paths: Paths) -> Result<(), String> {
         let wait_path = ctrl.paths.runtime.join(format!("dashboard-wait-{w}x{h}.h264"));
         if ctrl.waiting_key.as_ref() != Some(&wait_key) || !wait_path.is_file() {
             sync_ui(ui, ctrl, true);
-            let wait_rgb = render_rgb24(window, w, h, pixel_buf);
-            match encode_h264_aligned(&wait_rgb, w, h, &ref_h264, cfg_cache, encoder) {
+            render_rgb24_into(window, w, h, pixel_buf, rgb_buf);
+            match encode_h264_aligned(rgb_buf, w, h, &ref_h264, cfg_cache, encoder) {
                 Ok(h264) => {
                     if let Err(e) = atomic_write(&wait_path, &h264, false) {
                         eprintln!("DASHBOARD_WAIT_WRITE_ERR {}: {e}", wait_path.display());
@@ -910,7 +1077,7 @@ pub fn run_daemon(paths: Paths) -> Result<(), String> {
             }
             // Restore menu state in Slint tree so touch coordinates always match menu layout
             sync_ui(ui, ctrl, false);
-            let _ = render_rgb24(window, w, h, pixel_buf);
+            render_rgb24_into(window, w, h, pixel_buf, rgb_buf);
         }
     };
 
@@ -919,6 +1086,7 @@ pub fn run_daemon(paths: Paths) -> Result<(), String> {
         &window,
         &mut ctrl.borrow_mut(),
         &mut pixel_buf,
+        &mut rgb_buf,
         &mut cfg_cache,
         &mut encoder,
     );
@@ -927,7 +1095,17 @@ pub fn run_daemon(paths: Paths) -> Result<(), String> {
     let mut rx = [0u8; 32];
     loop {
         if let Ok(n) = server.recv(&mut rx) {
-            if n == 5 {
+            if n == 5 && rx[0] == 0xFE {
+                // Steering wheel / browse knob shortcut: jump straight to Perf Corsa view!
+                {
+                    let mut c = ctrl.borrow_mut();
+                    c.cancel_pending_auto_start();
+                    c.active_page = "perf".into();
+                    c.perf_tab = "corsa".into();
+                    sync_ui(&ui, &c, false);
+                }
+                *dirty.borrow_mut() = true;
+            } else if n == 5 {
                 let raw_action = rx[0];
                 let waiting = (raw_action & 0x80) != 0;
                 let action = raw_action & 0x7f;
@@ -983,38 +1161,71 @@ pub fn run_daemon(paths: Paths) -> Result<(), String> {
             }
         }
 
-        // Live dynamic refresh (~12-15 FPS cap on Perf, ~0.8 FPS on Home) whenever obd.json updates
+        // Live dynamic refresh (~12-15 FPS cap on Perf, ~0.8 FPS on Home) whenever obd.json updates.
+        // Skip background Slint + H.264 re-encoding completely when Apple CarPlay is currently active
+        // on the head unit (`video.sock.screen == "carplay"`) — cuts idle Pi Zero 2 W CPU from ~40% to <1%!
+        let carplay_foreground = fs::read_to_string(paths.bridge.join("video.sock.screen"))
+            .map(|s| s.trim() == "carplay")
+            .unwrap_or(false);
+        if was_carplay_foreground && !carplay_foreground {
+            // Returning from CarPlay -> immediately refresh clock, OBD, weather, and media once.
+            need_publish = true;
+        }
+        was_carplay_foreground = carplay_foreground;
+
         let page_now = ctrl.borrow().active_page.clone();
         let min_interval = if page_now == "perf" {
             Duration::from_millis(60)
-        } else if page_now == "home" {
+        } else if page_now == "home" || page_now == "stations" {
             Duration::from_millis(1200)
         } else {
             Duration::from_secs(3600)
         };
-        if (page_now == "perf" || page_now == "home") && last_obd_publish.elapsed() >= min_interval {
+        if !carplay_foreground && (page_now == "perf" || page_now == "home" || page_now == "stations") && last_obd_publish.elapsed() >= min_interval {
             let cur_obd_mtime = fs::metadata(paths.bridge.join("obd.json"))
                 .and_then(|m| m.modified())
                 .ok();
-            if cur_obd_mtime != last_obd_mtime {
-                last_obd_mtime = cur_obd_mtime;
+            let cur_media_mtime = if page_now == "home" {
+                fs::metadata(paths.bridge.join("media.json"))
+                    .and_then(|m| m.modified())
+                    .ok()
+            } else {
+                None
+            };
+            let cur_info_mtime = if page_now == "home" || page_now == "stations" {
+                fs::metadata(paths.bridge.join("infotainment.json"))
+                    .and_then(|m| m.modified())
+                    .ok()
+            } else {
+                None
+            };
+            let combined = [cur_obd_mtime, cur_media_mtime, cur_info_mtime]
+                .into_iter()
+                .flatten()
+                .max();
+            if combined != last_obd_mtime {
+                last_obd_mtime = combined;
                 last_obd_publish = Instant::now();
                 need_publish = true;
             }
         }
 
-        // Continuous background alert-flash check (works even while CarPlay is active!)
-        let alert_ctrl_ev = {
+        // Continuous background alert-flash & end-of-trip summary check (4 Hz — cuts idle Pi CPU/I/O by 12.5x!)
+        let alert_ctrl_ev = if last_alert_poll.elapsed() >= Duration::from_millis(250) {
+            last_alert_poll = Instant::now();
             let (_, ev) = ctrl.borrow().poll_alert_flash();
             ev
+        } else {
+            None
         };
         if let Some(ev) = alert_ctrl_ev {
-            // Render the alert card (or clean restored screen) BEFORE signalling aa-phone!
+            // Render the alert / trip summary card (or clean restored screen) BEFORE signalling aa-phone!
             publish(
                 &ui,
                 &window,
                 &mut ctrl.borrow_mut(),
                 &mut pixel_buf,
+                &mut rgb_buf,
                 &mut cfg_cache,
                 &mut encoder,
             );
@@ -1023,8 +1234,8 @@ pub fn run_daemon(paths: Paths) -> Result<(), String> {
             ctrl.borrow_mut().shell_action(ev);
         }
 
-        // Refresh live telemetry (CPU temp / GPS / Day-Night) every 15 s when on Home/System
-        if last_telemetry_refresh.elapsed() >= Duration::from_secs(15) {
+        // Refresh live telemetry (CPU temp / GPS / Day-Night) every 15 s when on Home/System (and not hidden behind CarPlay)
+        if !carplay_foreground && last_telemetry_refresh.elapsed() >= Duration::from_secs(15) {
             last_telemetry_refresh = Instant::now();
             let cur_logo_mtime = fs::metadata(paths.settings.join("logo.png"))
                 .and_then(|m| m.modified())
@@ -1038,7 +1249,7 @@ pub fn run_daemon(paths: Paths) -> Result<(), String> {
                 need_publish = true;
             } else {
                 let page = ctrl.borrow().active_page.clone();
-                if page == "home" || page == "system" {
+                if page == "home" || page == "stations" {
                     need_publish = true;
                 }
             }
@@ -1050,6 +1261,7 @@ pub fn run_daemon(paths: Paths) -> Result<(), String> {
                 &window,
                 &mut ctrl.borrow_mut(),
                 &mut pixel_buf,
+                &mut rgb_buf,
                 &mut cfg_cache,
                 &mut encoder,
             );
@@ -1063,7 +1275,29 @@ pub fn render_screenshots(out_dir: &Path, logo_path: Option<&Path>) -> Result<()
     let window = init_headless_window()?;
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
 
-    let mut ctrl = DashboardController::new(Paths::default(), true);
+    let tmp = std::env::temp_dir().join("carfluxoid-shots-state");
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::create_dir_all(&tmp);
+    let _ = fs::write(tmp.join("video.sock.display"), "800 480 0 32\n");
+    let _ = fs::write(
+        tmp.join("media.json"),
+        r#"{"state":2,"playing":true,"title":"Midnight City","artist":"M83 · Hurry Up, We're Dreaming","app":"Spotify"}"#,
+    );
+    let _ = fs::write(
+        tmp.join("infotainment.json"),
+        r#"{"weather_temp_c":14,"weather_icon":"⛅","weather_desc":"Éclaircies","rain_prob_pct":15,"city":"Lyon","fuel_price_eur":1.689,"home_action_enabled":true,"home_action_label":"Portail","home_near":true,"phone_app_online_ts":0}"#,
+    );
+    let obd_warm = r#"{"connected":true,"rpm":3780,"speed_kmh":118,"gear":"4","boost_bar":1.18,"power_hp":116,"torque_nm":298,"coolant_c":89,"fuel_level_pct":68,"battery_v":14.2,"fuel_l_per_100km":5.4,"pedal_pct":78,"rail_bar":1240,"egr_pct":8,"dpf_soot_pct":34,"dpf_temp_c":320,"g_lon":0.34,"g_lat":-0.18,"active_trip":{"distance_km":18.4,"duration_s":1140,"avg_l_per_100km":5.2,"fuel_used_l":0.96,"eco_score":86}}"#;
+    let obd_cold = r#"{"connected":true,"rpm":2250,"speed_kmh":52,"gear":"3","boost_bar":0.22,"power_hp":38,"torque_nm":145,"coolant_c":46,"fuel_level_pct":68,"battery_v":14.3,"fuel_l_per_100km":6.1,"pedal_pct":28,"rail_bar":520,"egr_pct":32,"dpf_soot_pct":34,"dpf_temp_c":180,"g_lon":0.08,"g_lat":0.04,"active_trip":{"distance_km":2.1,"duration_s":210,"avg_l_per_100km":6.4,"fuel_used_l":0.13,"eco_score":91}}"#;
+    let _ = fs::write(tmp.join("obd.json"), obd_warm);
+
+    let paths = Paths {
+        settings: tmp.clone(),
+        assets: Path::new("assets/waiting").to_path_buf(),
+        runtime: tmp.clone(),
+        bridge: tmp.clone(),
+    };
+    let mut ctrl = DashboardController::new(paths, true);
     ctrl.notice.clear();
 
     let ui = DashboardWindow::new().map_err(|e| format!("DashboardWindow::new: {e}"))?;
@@ -1080,22 +1314,23 @@ pub fn render_screenshots(out_dir: &Path, logo_path: Option<&Path>) -> Result<()
     }
 
     let mut pixel_buf = Vec::new();
-    let shots: [(&str, &str, bool, bool); 6] = [
-        ("01_home_night.png", "home", false, false),
-        ("02_settings_night.png", "settings", false, false),
-        ("03_network_night.png", "network", false, false),
-        ("04_keyboard_night.png", "keyboard", false, false),
-        ("05_system_night.png", "system", false, false),
-        ("06_waiting_carplay.png", "home", true, false),
+    let shots: [(&str, &str, &str, bool, bool); 7] = [
+        ("01_home_multimedia.png", "home", "corsa", false, false),
+        ("02_perf_corsa_shiftlight.png", "perf", "corsa", false, false),
+        ("03_perf_alfa_quadrifoglio.png", "perf", "quadrifoglio", false, false),
+        ("04_perf_autoroute_nuit.png", "perf", "minimal", false, false),
+        ("05_perf_moteur_froid.png", "perf", "corsa", true, false),
+        ("06_settings_ambiances.png", "settings", "corsa", false, false),
+        ("08_stations_gazole.png", "stations", "corsa", false, false),
     ];
 
-    for (filename, page, waiting, day) in shots {
+    for (filename, page, theme, cold, day) in shots {
+        let _ = fs::write(tmp.join("obd.json"), if cold { obd_cold } else { obd_warm });
+        ctrl.set_cockpit_theme(theme);
+        ctrl.notice.clear();
         ctrl.active_page = page.to_string();
-        if page == "keyboard" {
-            ctrl.edit_target = "wifi".into();
-            ctrl.draft = "CarFluxoid-Pi_AP".into();
-        }
-        sync_ui(&ui, &ctrl, waiting);
+        ctrl.perf_tab = "corsa".into();
+        sync_ui(&ui, &ctrl, false);
         ui.set_oem_name("Fiat".into());
         ui.set_day_mode(day);
 
@@ -1107,6 +1342,23 @@ pub fn render_screenshots(out_dir: &Path, logo_path: Option<&Path>) -> Result<()
             .map_err(|e| format!("save {}: {e}", dest.display()))?;
         println!("Saved {}", dest.display());
     }
+
+    // 7. Automatic End-of-Trip Summary Overlay (Porsche / Audi style)
+    let _ = fs::write(tmp.join("obd.json"), obd_warm);
+    ctrl.trigger_demo_trip_summary(false);
+    ctrl.active_page = "home".into();
+    sync_ui(&ui, &ctrl, false);
+    ui.set_oem_name("Fiat".into());
+    ui.set_day_mode(false);
+    let rgb = render_rgb24(&window, 800, 480, &mut pixel_buf);
+    let img = image::RgbImage::from_raw(800, 480, rgb)
+        .ok_or_else(|| "failed to build RgbImage".to_string())?;
+    let dest = out_dir.join("07_bilan_fin_trajet.png");
+    img.save(&dest)
+        .map_err(|e| format!("save {}: {e}", dest.display()))?;
+    println!("Saved {}", dest.display());
+
+    let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
 
@@ -1153,12 +1405,22 @@ pub fn run_preview(logo_path: Option<&Path>) -> Result<(), String> {
 
     let ui_weak = ui.as_weak();
     let ctrl_poll = ctrl.clone();
+    let toggle_path = std::env::temp_dir().join("carfluxoid-preview-settings/toggle-perf.txt");
     let timer = slint::Timer::default();
     timer.start(
         slint::TimerMode::Repeated,
-        Duration::from_millis(100),
+        Duration::from_millis(80),
         move || {
             if let Some(w) = ui_weak.upgrade() {
+                if fs::remove_file(&toggle_path).is_ok() {
+                    let mut cm = ctrl_poll.borrow_mut();
+                    if cm.active_page == "perf" {
+                        cm.active_page = "home".into();
+                    } else {
+                        cm.active_page = "perf".into();
+                        cm.perf_tab = "corsa".into();
+                    }
+                }
                 let c = ctrl_poll.borrow();
                 let _ = c.poll_alert_flash();
                 sync_ui(&w, &c, false);

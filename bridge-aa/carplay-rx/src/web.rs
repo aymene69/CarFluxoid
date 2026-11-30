@@ -107,20 +107,27 @@ fn read_trimmed(path:impl AsRef<Path>)->Option<String>{
  std::fs::read_to_string(path).ok().map(|s|s.trim().to_string()).filter(|s|!s.is_empty())
 }
 fn read_tail(path:impl AsRef<Path>,max_bytes:usize)->Option<String>{
- let data=std::fs::read(path).ok()?;
- let slice=if data.len()>max_bytes {&data[data.len()-max_bytes..]} else {&data[..]};
- Some(String::from_utf8_lossy(slice).into_owned())
+ use std::io::{Read,Seek,SeekFrom};
+ let mut f=std::fs::File::open(path).ok()?;
+ let len=f.metadata().ok()?.len();
+ if len>max_bytes as u64 {
+  let _=f.seek(SeekFrom::End(-(max_bytes as i64)));
+ }
+ let mut buf=Vec::with_capacity((len as usize).min(max_bytes));
+ f.read_to_end(&mut buf).ok()?;
+ Some(String::from_utf8_lossy(&buf).into_owned())
 }
 fn service_state(name:&str)->String{
- if let Some(state)=Command::new("systemctl").args(["is-active",name]).output().ok()
-  .map(|o|String::from_utf8_lossy(&o.stdout).trim().to_string())
-  .filter(|s|!s.is_empty()) {
-  return state;
- }
+ // Buildroot CarFluxoidOS uses pidfiles in /run/carfluxoid-svc; check first to avoid failing systemctl fork/exec.
  if let Some(pid)=read_trimmed(format!("/run/carfluxoid-svc/{name}.pid"))
   .and_then(|s|s.parse::<u32>().ok()) {
   if Path::new(&format!("/proc/{pid}")).exists() { return "active".into(); }
   return "inactive".into();
+ }
+ if let Some(state)=Command::new("systemctl").args(["is-active",name]).output().ok()
+  .map(|o|String::from_utf8_lossy(&o.stdout).trim().to_string())
+  .filter(|s|!s.is_empty()) {
+  return state;
  }
  "unknown".into()
 }
@@ -333,16 +340,117 @@ fn handle(mut s:TcpStream)->std::io::Result<()>{
     "warm"=>"info|MOTEUR À TEMPÉRATURE|Liquide de refroidissement à 80 °C · Moteur prêt\n",
     "overheat"=>"critical|SURCHAUFFE MOTEUR !|Température eau critique : 104 °C · Ralentissez !\n",
     "dtc"=>"critical|NOUVEAU DÉFAUT : P0401|Débit EGR insuffisant (vanne encrassée)\n",
+    "radar"=>"warning|ZONE DE DANGER · 450 m|Radar fixe · Limitation 90 km/h\n",
     _=>"critical|RÉGÉNÉRATION FAP EN COURS|Échappement 624 °C · Ne coupez pas le moteur !\n",
    };
    let dst=bridge_dir().join("alert-test.txt");
    let _=std::fs::write(&dst,payload);
    reply(&mut s,"200 OK","application/json; charset=utf-8",br#"{"ok":true}"#);
   },
+  ("POST","/api/alert/custom")=>{
+   if let Ok(v)=serde_json::from_slice::<serde_json::Value>(body){
+    let sev=match v.get("severity").and_then(|x|x.as_str()).unwrap_or("warning"){
+     "critical"=>"critical","info"=>"info",_=>"warning"
+    };
+    let clean=|s:&str|s.replace(['|','\n','\r']," ").trim().chars().take(90).collect::<String>();
+    let title=clean(v.get("title").and_then(|x|x.as_str()).unwrap_or("ALERTE CARFLUXOID"));
+    let sub=clean(v.get("subtitle").and_then(|x|x.as_str()).unwrap_or(""));
+    let line=format!("{sev}|{title}|{sub}\n");
+    let _=std::fs::write(bridge_dir().join("alert-test.txt"),line);
+    reply(&mut s,"200 OK","application/json; charset=utf-8",br#"{"ok":true}"#);
+   }else{
+    reply(&mut s,"400 Bad Request","text/plain; charset=utf-8",b"JSON alerte invalide");
+   }
+  },
   ("POST","/api/time")=>{
    match extract_unix_body(body).ok_or_else(||"Timestamp unix invalide.".to_string()).and_then(crate::obd::sync_system_time){
     Ok(ts)=>reply(&mut s,"200 OK","application/json; charset=utf-8",format!(r#"{{"unix":{ts}}}"#).as_bytes()),
     Err(err)=>reply(&mut s,"400 Bad Request","text/plain; charset=utf-8",err.as_bytes()),
+   }
+  },
+  ("GET","/api/infotainment")=>{
+   let text=std::fs::read_to_string(bridge_dir().join("infotainment.json"))
+    .or_else(|_|std::fs::read_to_string(dir().join("infotainment.json")))
+    .unwrap_or_else(|_|"{}".into());
+   reply(&mut s,"200 OK","application/json; charset=utf-8",text.as_bytes());
+  },
+  ("POST","/api/trip-summary/test")=>{
+   let dst=bridge_dir().join("trip-summary-test.txt");
+   let _=std::fs::write(&dst,b"1\n");
+   reply(&mut s,"200 OK","application/json; charset=utf-8",br#"{"ok":true}"#);
+  },
+  ("GET","/api/blackbox")=>reply(&mut s,"200 OK","application/json; charset=utf-8",crate::obd::list_incidents_json().as_bytes()),
+  ("POST","/api/blackbox/capture")=>reply(&mut s,"200 OK","application/json; charset=utf-8",crate::obd::capture_blackbox_manual().as_bytes()),
+  ("GET",p) if p.starts_with("/api/blackbox/")=>{
+   let id=&p["/api/blackbox/".len()..];
+   match crate::obd::get_incident_json(id){
+    Some(json)=>reply(&mut s,"200 OK","application/json; charset=utf-8",json.as_bytes()),
+    None=>reply(&mut s,"404 Not Found","text/plain",b"Incident not found"),
+   }
+  },
+  ("DELETE",p) if p.starts_with("/api/blackbox/")=>{
+   let id=&p["/api/blackbox/".len()..];
+   let ok=crate::obd::delete_incident(id);
+   reply(&mut s,"200 OK","application/json; charset=utf-8",if ok{br#"{"ok":true}"#}else{br#"{"ok":false}"#});
+  },
+  ("GET","/api/valet")=>reply(&mut s,"200 OK","application/json; charset=utf-8",crate::obd::valet_json().as_bytes()),
+  ("POST","/api/valet/start")=>reply(&mut s,"200 OK","application/json; charset=utf-8",crate::obd::start_valet().as_bytes()),
+  ("POST","/api/valet/stop")=>reply(&mut s,"200 OK","application/json; charset=utf-8",crate::obd::stop_valet().as_bytes()),
+  ("GET","/api/nav/trigger")=>{
+   let text=std::fs::read_to_string(bridge_dir().join("nav-trigger.json")).unwrap_or_else(|_|r#"{"seq":0}"#.into());
+   reply(&mut s,"200 OK","application/json; charset=utf-8",text.as_bytes());
+  },
+  ("POST","/api/nav/trigger")=>{
+   let dst=bridge_dir().join("nav-trigger.json");
+   let prev=std::fs::read_to_string(&dst).ok()
+    .and_then(|t|serde_json::from_str::<serde_json::Value>(&t).ok())
+    .and_then(|v|v.get("seq").and_then(|n|n.as_u64()))
+    .unwrap_or(0);
+   let next=prev.saturating_add(1);
+   let ts=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
+   let parsed=serde_json::from_slice::<serde_json::Value>(body).unwrap_or_else(|_|serde_json::json!({}));
+   let lat=parsed.get("lat").and_then(|v|v.as_f64()).unwrap_or(0.0);
+   let lon=parsed.get("lon").and_then(|v|v.as_f64()).unwrap_or(0.0);
+   let label=parsed.get("label").and_then(|v|v.as_str()).unwrap_or("Station");
+   let payload=serde_json::json!({"seq":next,"triggered_at":ts,"lat":lat,"lon":lon,"label":label}).to_string();
+   let tmp=bridge_dir().join("nav-trigger.json.tmp");
+   if std::fs::write(&tmp,&payload).is_ok(){let _=std::fs::rename(&tmp,&dst);}
+   reply(&mut s,"200 OK","application/json; charset=utf-8",payload.as_bytes());
+  },
+  ("GET","/api/home/trigger")=>{
+   let text=std::fs::read_to_string(bridge_dir().join("home-trigger.json")).unwrap_or_else(|_|r#"{"seq":0}"#.into());
+   reply(&mut s,"200 OK","application/json; charset=utf-8",text.as_bytes());
+  },
+  ("POST","/api/home/trigger")=>{
+   let dst=bridge_dir().join("home-trigger.json");
+   let prev=std::fs::read_to_string(&dst).ok()
+    .and_then(|t|serde_json::from_str::<serde_json::Value>(&t).ok())
+    .and_then(|v|v.get("seq").and_then(|n|n.as_u64()))
+    .unwrap_or(0);
+   let next=prev.saturating_add(1);
+   let ts=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
+   let payload=format!(r#"{{"seq":{next},"triggered_at":{ts}}}"#);
+   let tmp=bridge_dir().join("home-trigger.json.tmp");
+   if std::fs::write(&tmp,&payload).is_ok(){let _=std::fs::rename(&tmp,&dst);}
+   reply(&mut s,"200 OK","application/json; charset=utf-8",payload.as_bytes());
+  },
+  ("POST","/api/infotainment")=>{
+   if body.len()>8192{
+    reply(&mut s,"400 Bad Request","text/plain; charset=utf-8",b"JSON infotainment invalide");
+   }else if let Ok(mut parsed)=serde_json::from_slice::<serde_json::Value>(body){
+    let tmp=bridge_dir().join("infotainment.json.tmp");
+    let dst=bridge_dir().join("infotainment.json");
+    if std::fs::write(&tmp,body).is_ok(){let _=std::fs::rename(&tmp,&dst);}
+    // Strip volatile per-drive heartbeat before comparing/persisting to microSD (saves SD flash wear)
+    if let Some(obj)=parsed.as_object_mut(){obj.remove("phone_app_online_ts");}
+    if let Ok(persist_bytes)=serde_json::to_vec(&parsed){
+     if std::fs::read(dir().join("infotainment.json")).ok().as_deref()!=Some(persist_bytes.as_slice()){
+      let _=save("infotainment.json",&persist_bytes);
+     }
+    }
+    reply(&mut s,"200 OK","application/json; charset=utf-8",br#"{"ok":true}"#);
+   }else{
+    reply(&mut s,"400 Bad Request","text/plain; charset=utf-8",b"JSON infotainment invalide");
    }
   },
   ("POST","/api/trips/finish")=>{crate::obd::request_finish_trip();reply(&mut s,"200 OK","application/json; charset=utf-8",crate::obd::live_json().as_bytes());},

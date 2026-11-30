@@ -298,6 +298,10 @@ static void sensor_subscribe(void){
   {10,0},    /* SENSOR_NIGHT_MODE */
   {1,1000},  /* SENSOR_LOCATION */
   {3,1000},  /* SENSOR_SPEED */
+  {7,0},     /* SENSOR_PARKING_BRAKE (handbrake -> smart turbo cooldown!) */
+  {13,0},    /* SENSOR_DRIVING_STATUS (0=unrestricted/handbrake on Uconnect VP2) */
+  {20,100},  /* SENSOR_GYROSCOPE_DATA (3-axis car gyro -> real lateral G) */
+  {21,1000}, /* SENSOR_GPS_SATELLITE_DATA */
  };
  unsigned char req[16];
  for(size_t i=0;i<sizeof wants/sizeof *wants;i++){
@@ -307,6 +311,29 @@ static void sensor_subscribe(void){
  }
  fprintf(stderr,"AA_SENSOR_SUB ch=%d mask=0x%x\n",sensor_channel,sensor_mask);
  session_trace("AA_SENSOR_SUB ch=%d mask=0x%x",sensor_channel,sensor_mask);
+}
+static void dump_service_discovery(const unsigned char *p,size_t n){
+ size_t i=0,l;unsigned t;uint64_t v;const unsigned char *b;
+ char summary[256];size_t pos=0;summary[0]=0;
+ while(i<n){
+  if(field(p,n,&i,&t,&v,&b,&l))break;
+  if(t!=1||!b)continue;
+  int id=(int)value(b,l,1,0);
+  size_t j=0,sl;unsigned st;uint64_t sv;const unsigned char *sb;
+  while(j<l){
+   if(field(b,l,&j,&st,&sv,&sb,&sl))break;
+   if(st==1||!sb)continue;
+   if(pos+20<sizeof summary){
+    if(st==3){
+     int codec=(int)value(sb,sl,1,1),atype=(int)value(sb,sl,2,0);
+     pos+=(size_t)snprintf(summary+pos,sizeof summary-pos,"%sch%d:s3(c%d,t%d)",pos?" ":"",id,codec,atype);
+    }else{
+     pos+=(size_t)snprintf(summary+pos,sizeof summary-pos,"%sch%d:s%u",pos?" ":"",id,st);
+    }
+   }
+  }
+ }
+ if(pos)session_trace("AA_DISCOVERY_ALL %s",summary);
 }
 static void put_le32(unsigned char *dst,uint32_t v){
  dst[0]=(unsigned char)(v&255);dst[1]=(unsigned char)((v>>8)&255);
@@ -359,6 +386,124 @@ static unsigned media_elapsed_secs,media_logged_state;
 static char media_source_name[64]="CarPlay",media_logged_source[64];
 static unsigned char media_logged_meta[512];
 static size_t media_logged_meta_len;
+/* 3.5" Instrument Cluster exclusive OBD telemetry overlay on MediaPlaybackStatus (ch=11),
+ * toggled via short press on steering-wheel Call button (0x10004). */
+static int cluster_obd_mode,cluster_obd_dirty,cluster_obd_chime;
+static uint64_t cluster_obd_last_us;
+static unsigned char cluster_obd_sent[256];
+static size_t cluster_obd_sent_len;
+
+static int json_get_double(const char *json,const char *key,double *out){
+ char pat[64];
+ snprintf(pat,sizeof pat,"\"%s\":",key);
+ const char *p=strstr(json,pat);
+ if(!p)return 0;
+ p+=strlen(pat);
+ while(*p==' '||*p=='\t')p++;
+ if(*p=='n'||*p=='\"'||!*p)return 0; /* null or string */
+ char *end=NULL;
+ double val=strtod(p,&end);
+ if(!end||end==p)return 0;
+ *out=val;
+ return 1;
+}
+static int json_get_bool(const char *json,const char *key){
+ char pat[64];
+ snprintf(pat,sizeof pat,"\"%s\":",key);
+ const char *p=strstr(json,pat);
+ if(!p)return 0;
+ p+=strlen(pat);
+ while(*p==' '||*p=='\t')p++;
+ return strncmp(p,"true",4)==0;
+}
+/* Format 3.5" Fiat Tipo monochrome cluster title (field 1 `song`, 2 lines max <= 27 ASCII chars).
+ * Page 1: Engine Health (Exact Coolant C, 12V Battery, EGR/Intake — NO turbo, NO L/100, NO broken FAP)
+ * Page 2: Trip Cost (EUR), GPS Altitude (m) & Local Weather / Rain %
+ * Page 3: Live Power (ch), Torque (Nm) & Eco Score / Fuel Rail bar */
+static void format_cluster_obd_page(int page,const char *json,const char *info_json,char song[64],char artist[64],char album[64]){
+ snprintf(artist,64,"CarFluxoid");
+ snprintf(album,64,"CarFluxoid");
+
+ /* Page 2 works even partially without OBD (e.g. GPS altitude + iPhone weather)! */
+ if(page==2){
+  double fuel_l=0,price=1.69,alt=0,wtemp=0,rain=0;
+  int has_fuel=json&&json_get_double(json,"fuel_used_l",&fuel_l)&&fuel_l>=0.01;
+  int has_alt=json&&json_get_double(json,"alt_m",&alt);
+  int has_wtemp=info_json&&json_get_double(info_json,"weather_temp_c",&wtemp);
+  int has_rain=info_json&&json_get_double(info_json,"rain_prob_pct",&rain);
+  if(info_json){double p=0;if(json_get_double(info_json,"fuel_price_eur",&p)&&p>=0.8&&p<=4.0)price=p;}
+  double cost=fuel_l*price;
+  if(has_fuel&&has_alt&&has_wtemp&&has_rain){
+   snprintf(song,64,"%.2fE Alt %.0fm %.0fC %.0f%%",cost,alt,wtemp,rain);
+  }else if(has_fuel&&has_alt){
+   snprintf(song,64,"Trajet %.2fE  Alt %.0fm",cost,alt);
+  }else if(has_fuel&&has_wtemp&&has_rain){
+   snprintf(song,64,"%.2fE  %.0fC Pluie %.0f%%",cost,wtemp,rain);
+  }else if(has_fuel&&has_wtemp){
+   snprintf(song,64,"Trajet %.2fE  Meteo %.0fC",cost,wtemp);
+  }else if(has_alt&&has_wtemp&&has_rain){
+   snprintf(song,64,"Alt %.0fm  %.0fC Pluie %.0f%%",alt,wtemp,rain);
+  }else if(has_wtemp&&has_rain){
+   snprintf(song,64,"Meteo %.0fC  Pluie %.0f%%",wtemp,rain);
+  }else if(has_alt){
+   snprintf(song,64,"Altitude GPS %.0fm",alt);
+  }else if(has_fuel){
+   snprintf(song,64,"Cout trajet %.2f EUR",cost);
+  }else{
+   snprintf(song,64,"Trajet 0.00E  GPS/Meteo");
+  }
+  return;
+ }
+
+ int connected=json&&json_get_bool(json,"connected");
+ if(!connected){
+  snprintf(song,64,"Vgate OBD en attente");
+  return;
+ }
+
+ double hp=0,nm=0,coolant=0,batt=0,egr=0,intake=0,rail=0,eco=0;
+ int has_hp=json_get_double(json,"power_hp",&hp);
+ int has_nm=json_get_double(json,"torque_nm",&nm);
+ int has_cool=json_get_double(json,"coolant_c",&coolant);
+ int has_batt=json_get_double(json,"battery_v",&batt);
+ int has_egr=json_get_double(json,"egr_pct",&egr);
+ int has_intake=json_get_double(json,"intake_c",&intake);
+ int has_rail=json_get_double(json,"rail_bar",&rail);
+ int has_eco=json_get_double(json,"eco_score",&eco);
+
+ if(page==3){
+  if(has_hp&&has_nm&&has_eco)snprintf(song,64,"%.0fch %.0fNm  Eco %.0f/100",hp,nm,eco);
+  else if(has_hp&&has_nm&&has_rail)snprintf(song,64,"%.0fch %.0fNm  Rail %.0fb",hp,nm,rail);
+  else if(has_hp&&has_nm)snprintf(song,64,"Puiss %.0fch  %.0fNm",hp,nm);
+  else if(has_rail&&has_egr)snprintf(song,64,"Rail %.0fb  EGR %.0f%%",rail,egr);
+  else snprintf(song,64,"Perf OBD en attente");
+  return;
+ }
+
+ /* Page 1 (default): Engine Health — Exact Coolant C + Battery V + EGR / Intake */
+ if(has_cool&&coolant>=100.0){
+  snprintf(song,64,"ALERTE EAU %.0fC RALENTIR",coolant);
+ }else if(has_cool&&coolant<75.0){
+  if(has_batt&&has_egr)snprintf(song,64,"FROID %.0fC %.1fV EGR %.0f%%",coolant,batt,egr);
+  else if(has_batt)snprintf(song,64,"FROID %.0fC  Batt %.1fV",coolant,batt);
+  else snprintf(song,64,"MOTEUR FROID %.0fC",coolant);
+ }else if(has_cool&&has_batt&&has_egr){
+  snprintf(song,64,"Eau %.0fC %.1fV EGR %.0f%%",coolant,batt,egr);
+ }else if(has_cool&&has_batt&&has_intake){
+  snprintf(song,64,"Eau %.0fC %.1fV Adm %.0fC",coolant,batt,intake);
+ }else if(has_cool&&has_batt){
+  snprintf(song,64,"Eau %.0fC  Batt %.1fV",coolant,batt);
+ }else if(has_cool){
+  snprintf(song,64,"Eau %.0fC  OBD OK",coolant);
+ }else if(has_batt){
+  snprintf(song,64,"Batt %.1fV  OBD OK",batt);
+ }else{
+  snprintf(song,64,"OBD CONNECTE");
+ }
+}
+static void format_cluster_obd_lines(const char *json,char song[64],char artist[64],char album[64]){
+ format_cluster_obd_page(1,json,NULL,song,artist,album);
+}
 static void send_default_media_meta(void){
  if(media_status_channel<=0||!media_status_ready||media_meta_len)return;
  unsigned char msg[64];size_t pos=0;
@@ -370,10 +515,10 @@ static void send_default_media_meta(void){
 }
 static void media_status_update(unsigned state){
  if(media_status_channel<=0||!media_status_ready)return;
- if(state==2&&!media_meta_len)send_default_media_meta();
+ if(!cluster_obd_mode&&state==2&&!media_meta_len)send_default_media_meta();
  /* MediaPlaybackStatus (0x8001): field 1 = state (1=STOPPED, 2=PLAYING, 3=PAUSED), field 2 = source, field 3 = playback_seconds. */
  unsigned char msg[96];size_t pos=0;
- const char *src=media_source_name[0]?media_source_name:"CarPlay";
+ const char *src=cluster_obd_mode?"CarFluxoid OBD":(media_source_name[0]?media_source_name:"CarPlay");
  if(pb_put_field_varint(msg,sizeof msg,&pos,1,state))return;
  if(pb_put_field_bytes(msg,sizeof msg,&pos,2,(const unsigned char*)src,strlen(src)))return;
  if(pb_put_field_varint(msg,sizeof msg,&pos,3,media_elapsed_secs))return;
@@ -382,6 +527,81 @@ static void media_status_update(unsigned state){
   media_logged_state=state;
   snprintf(media_logged_source,sizeof media_logged_source,"%s",src);
   session_trace("AA_MEDIA_STATUS ch=%d state=%u pos=%us src=%s",media_status_channel,state,media_elapsed_secs,src);
+ }
+}
+static void cluster_obd_pump(uint64_t now){
+ if(media_status_channel<=0||!media_status_ready)return;
+ if(!cluster_obd_mode){
+  if(!cluster_obd_dirty)return;
+  cluster_obd_dirty=0;
+  cluster_obd_sent_len=0;
+  if(media_meta_len)send_msg(media_status_channel,11,0x8003,media_meta_buf,media_meta_len);
+  else send_default_media_meta();
+  media_status_update(audio_streaming?2:3);
+  session_trace("AA_CLUSTER_OBD_RESTORE_MEDIA bytes=%zu",media_meta_len);
+  return;
+ }
+ if(!cluster_obd_dirty&&cluster_obd_last_us&&now-cluster_obd_last_us<1000000ULL)return;
+ cluster_obd_last_us=now;
+ int was_dirty=cluster_obd_dirty;
+ cluster_obd_dirty=0;
+ static char obd_path[512],info_path[512];
+ static time_t last_obd_mtime,last_info_mtime;
+ static off_t last_obd_size,last_info_size;
+ static char json[24576],info[4096];
+ if(!obd_path[0]){
+  const char *sock=getenv("AA_VIDEO_SOCKET");
+  if(sock&&*sock){
+   const char *slash=strrchr(sock,'/');
+   if(slash&&(size_t)(slash-sock)+24<sizeof obd_path){
+    size_t dlen=(size_t)(slash-sock);
+    memcpy(obd_path,sock,dlen);
+    snprintf(obd_path+dlen,sizeof obd_path-dlen,"/obd.json");
+    memcpy(info_path,sock,dlen);
+    snprintf(info_path+dlen,sizeof info_path-dlen,"/infotainment.json");
+   }else{
+    snprintf(obd_path,sizeof obd_path,"/run/carfluxoid/obd.json");
+    snprintf(info_path,sizeof info_path,"/run/carfluxoid/infotainment.json");
+   }
+  }else{
+   snprintf(obd_path,sizeof obd_path,"/run/carfluxoid/obd.json");
+   snprintf(info_path,sizeof info_path,"/run/carfluxoid/infotainment.json");
+  }
+ }
+ struct stat st,ist;
+ int obd_same=(stat(obd_path,&st)==0&&st.st_mtime==last_obd_mtime&&st.st_size==last_obd_size);
+ int info_same=(cluster_obd_mode!=2)||(stat(info_path,&ist)==0&&ist.st_mtime==last_info_mtime&&ist.st_size==last_info_size);
+ if(!was_dirty&&obd_same&&info_same&&cluster_obd_sent_len>0){
+  return;
+ }
+ size_t jn=0;json[0]=0;
+ FILE *f=fopen(obd_path,"r");
+ if(f){
+  if(fstat(fileno(f),&st)==0){last_obd_mtime=st.st_mtime;last_obd_size=st.st_size;}
+  jn=fread(json,1,sizeof json-1,f);json[jn]=0;fclose(f);
+ }
+ size_t in=0;info[0]=0;
+ if(cluster_obd_mode==2){
+  FILE *fi=fopen(info_path,"r");
+  if(fi){
+   if(fstat(fileno(fi),&ist)==0){last_info_mtime=ist.st_mtime;last_info_size=ist.st_size;}
+   in=fread(info,1,sizeof info-1,fi);info[in]=0;fclose(fi);
+  }
+ }
+ char song[64],artist[64],album[64];
+ format_cluster_obd_page(cluster_obd_mode,jn?json:NULL,in?info:NULL,song,artist,album);
+ unsigned char msg[256];size_t pos=0;
+ if(pb_put_field_bytes(msg,sizeof msg,&pos,1,(const unsigned char*)song,strlen(song)))return;
+ if(pb_put_field_bytes(msg,sizeof msg,&pos,2,(const unsigned char*)artist,strlen(artist)))return;
+ if(pb_put_field_bytes(msg,sizeof msg,&pos,3,(const unsigned char*)album,strlen(album)))return;
+ if(was_dirty||pos!=cluster_obd_sent_len||memcmp(msg,cluster_obd_sent,pos)!=0){
+  send_msg(media_status_channel,11,0x8003,msg,pos);
+  memcpy(cluster_obd_sent,msg,pos);
+  cluster_obd_sent_len=pos;
+  if(was_dirty){
+   media_status_update(audio_streaming?2:3);
+   session_trace("AA_CLUSTER_OBD_TX song=\"%s\" artist=\"%s\"",song,artist);
+  }
  }
 }
 /* Decode compact 0x30 NowPlaying datagram into AA MediaPlaybackMetadata (0x8003) protobuf. */
@@ -419,7 +639,7 @@ static void media_metadata_on_control(const unsigned char *pkt,size_t plen){
  int meta_changed=(mlen!=media_logged_meta_len||memcmp(media_meta_buf,media_logged_meta,mlen)!=0||strcmp(app,media_source_name)!=0);
  media_meta_len=mlen;
  snprintf(media_source_name,sizeof media_source_name,"%s",app);
- if(media_status_channel>0&&media_status_ready){
+ if(media_status_channel>0&&media_status_ready&&!cluster_obd_mode){
   if(meta_changed)send_msg(media_status_channel,11,0x8003,media_meta_buf,media_meta_len);
   if(state>=1&&state<=3)media_status_update(state);
   else if(audio_streaming)media_status_update(2);
@@ -430,6 +650,71 @@ static void media_metadata_on_control(const unsigned char *pkt,size_t plen){
    session_trace("AA_MEDIA_META ch=%d bytes=%zu state=%u pos=%us src=%s",media_status_channel,media_meta_len,state,media_elapsed_secs,media_source_name);
   }
  }
+}
+/* Dedicated AA System/Alert audio sink (AUDIO_STREAM_SYSTEM_AUDIO, type=2, e.g. Uconnect VP2 ch=6)
+ * mixed cleanly over CarPlay media without pausing Spotify/Apple Music. */
+static int alert_channel=-1,alert_ready,alert_unacked,alert_max_unacked=1;
+static unsigned alert_rate=16000,alert_channels=1,alert_session;
+static int find_alert_audio(const unsigned char *p,size_t n){
+ size_t i=0,l;unsigned t;uint64_t v;const unsigned char *b;
+ while(i<n){if(field(p,n,&i,&t,&v,&b,&l))return -1;if(t!=1||!b)continue;
+  int id=(int)value(b,l,1,0);size_t j=0,sl;unsigned st;uint64_t sv;const unsigned char *sb;
+  while(j<l){if(field(b,l,&j,&st,&sv,&sb,&sl))return -1;if(st!=3||!sb)continue;
+   int codec=(int)value(sb,sl,1,1),type=(int)value(sb,sl,2,0);
+   if(type!=2||codec!=1)continue;
+   size_t k=0,al;unsigned at;uint64_t av;const unsigned char *ab;
+   while(k<sl){if(field(sb,sl,&k,&at,&av,&ab,&al))return -1;if(at!=3||!ab)continue;
+    unsigned rate=(unsigned)value(ab,al,1,0),bits=(unsigned)value(ab,al,2,0),channels=(unsigned)value(ab,al,3,0);
+    if(id>0&&id<256&&bits==16&&(channels==1||channels==2)&&(rate==16000||rate==48000)){
+     alert_rate=rate;alert_channels=channels;
+     fprintf(stderr,"AA_ALERT_AUDIO_SELECTED channel=%d %u/16/%s\n",id,rate,channels==1?"mono":"stereo");
+     return id;
+    }
+   }
+  }
+ }
+ return -1;
+}
+static void alert_on_config(const unsigned char *body,size_t len){
+ if(value(body,len,1,0)!=2){session_trace("ALERT_AUDIO_CONFIG rejected %s",hex16(body,len));return;}
+ alert_max_unacked=audio_window(value(body,len,2,1));alert_unacked=0;alert_ready=1;
+ fprintf(stderr,"ALERT_AUDIO_READY ch=%d %u/%u window=%d\n",alert_channel,alert_rate,alert_channels,alert_max_unacked);
+ session_trace("ALERT_AUDIO_READY ch=%d rate=%u chs=%u window=%d",alert_channel,alert_rate,alert_channels,alert_max_unacked);
+}
+/* Synthesize a clean soft sine chime (kind: 1=OBD ON high tick, 2=Media low tick, 3=Alert double chime). */
+static void alert_play_chime(int kind,uint64_t now,uint64_t start){
+ if(alert_channel<=0||!alert_ready)return;
+ static const int16_t sin16[16]={0,3827,7071,9239,10000,9239,7071,3827,0,-3827,-7071,-9239,-10000,-9239,-7071,-3827};
+ unsigned ms=(kind==3)?140:55;
+ unsigned total=(alert_rate*ms)/1000;
+ if(total>3200)total=3200;
+ unsigned char pkt[8+3200*4];
+ uint64_t ts=now-start;
+ for(int k=7;k>=0;k--){pkt[k]=(unsigned char)ts;ts>>=8;}
+ int16_t *pcm=(int16_t*)(pkt+8);
+ unsigned f1=(kind==1)?1046:(kind==2)?784:880;
+ unsigned f2=(kind==3)?1175:f1;
+ uint32_t phase=0;
+ for(unsigned s=0;s<total;s++){
+  unsigned freq=(kind==3&&s>=total/2)?f2:f1;
+  uint32_t step=(uint32_t)(((uint64_t)freq<<16)/alert_rate);
+  phase+=step;
+  int32_t sample=sin16[(phase>>12)&15];
+  /* Smooth 10 ms fade-in / fade-out envelope so there is zero click */
+  unsigned fade=alert_rate/100;
+  if(fade<16)fade=16;
+  int32_t env=100;
+  if(s<fade)env=(int32_t)(s*100/fade);
+  else if(s+fade>total)env=(int32_t)((total-s)*100/fade);
+  int16_t v=(int16_t)((sample*env*55)/(100*100));
+  if(alert_channels==2){pcm[s*2]=v;pcm[s*2+1]=v;}else pcm[s]=v;
+ }
+ unsigned char begin[8]={8};size_t bn=1;unsigned id=++alert_session;
+ do{begin[bn++]=(unsigned char)((id&127)|(id>=128?128:0));id>>=7;}while(id);begin[bn++]=16;begin[bn++]=0;
+ send_msg(alert_channel,11,0x8001,begin,bn);
+ send_msg(alert_channel,11,0,pkt,8+(size_t)total*alert_channels*2);
+ send_msg(alert_channel,11,0x8002,"",0);
+ session_trace("ALERT_AUDIO_CHIME kind=%d ch=%d ms=%u",kind,alert_channel,ms);
 }
 /* Dedicated AA Guidance audio sink (e.g. Uconnect VP2 ch=5, 16 kHz mono PCM16) for Waze/Siri prompts. */
 #define GUIDANCE_STOP_IDLE_US 1500000ULL
@@ -694,14 +979,27 @@ static int microphone_on_open_response(const unsigned char *body,size_t len){
 }
 static void microphone_pcm(const unsigned char *body,size_t len,int timestamp){
  size_t skip=timestamp?8:0;if(!mic_open||len<=skip||(len-skip)%2)return;
- const char *path=getenv("AA_VIDEO_SOCKET");if(!path)return;
- struct sockaddr_un target={0};target.sun_family=AF_UNIX;
- if(snprintf(target.sun_path,sizeof target.sun_path,"%s.mic",path)>=(int)sizeof target.sun_path)return;
- int sock=socket(AF_UNIX,SOCK_DGRAM,0);if(sock<0)return;
+ static int mic_tx_sock=-1;
+ static struct sockaddr_un mic_target;
+ static int mic_target_ready;
+ if(!mic_target_ready){
+  mic_target_ready=1;
+  const char *path=getenv("AA_VIDEO_SOCKET");if(!path)return;
+  memset(&mic_target,0,sizeof mic_target);
+  mic_target.sun_family=AF_UNIX;
+  if(snprintf(mic_target.sun_path,sizeof mic_target.sun_path,"%s.mic",path)>=(int)sizeof mic_target.sun_path){
+   mic_target.sun_path[0]=0;return;
+  }
+ }
+ if(!mic_target.sun_path[0])return;
+ if(mic_tx_sock<0){
+  mic_tx_sock=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0);
+  if(mic_tx_sock<0)return;
+ }
  unsigned char packet[8196];packet[0]=mic_rate;packet[1]=mic_rate>>8;packet[2]=mic_rate>>16;packet[3]=mic_rate>>24;
  for(size_t at=skip;at<len;){size_t count=len-at;if(count>8192)count=8192;memcpy(packet+4,body+at,count);
-  if(sendto(sock,packet,count+4,MSG_DONTWAIT,(struct sockaddr*)&target,sizeof target)<0){if(mic_frames%100==0){perror("AA_MIC_FORWARD");session_trace("AA_MIC_FORWARD_ERR errno=%d",errno);}break;}at+=count;
- }close(sock);mic_frames++;if(mic_frames%100==1){fprintf(stderr,"AA_MIC_PCM frames=%lu rate=%u\n",mic_frames,mic_rate);session_trace("AA_MIC_PCM frames=%lu rate=%u bytes=%zu",mic_frames,mic_rate,len-skip);}
+  if(sendto(mic_tx_sock,packet,count+4,MSG_DONTWAIT,(struct sockaddr*)&mic_target,sizeof mic_target)<0){if(mic_frames%100==0){perror("AA_MIC_FORWARD");session_trace("AA_MIC_FORWARD_ERR errno=%d",errno);}break;}at+=count;
+ }mic_frames++;if(mic_frames%100==1){fprintf(stderr,"AA_MIC_PCM frames=%lu rate=%u\n",mic_frames,mic_rate);session_trace("AA_MIC_PCM frames=%lu rate=%u bytes=%zu",mic_frames,mic_rate,len-skip);}
 }
 static int find_media_audio(const unsigned char *p,size_t n){
  size_t i=0,l;unsigned t;uint64_t v;const unsigned char *b;
@@ -743,8 +1041,9 @@ static const struct {
  {0x54,0x22,1}, {0x55,0x20,3}, {0x56,0x20,10}, {0x57,0x20,4}, {0x58,0x20,5},
  {0x59,0x20,11}, {0x5a,0x20,12}, {0x5b,0x21,4},
  {0x7e,0x20,1}, {0x7f,0x20,2}, {0xa4,0x20,9}, {0xdb,0x22,1}, {0xe7,0x22,1},
- {0x10004,0x21,1},
+ {0x10001,0x00,0}, {0x10002,0x00,0}, {0x10004,0x21,1},
 };
+static int perf_toggle_requested;
 enum { AA_SCROLL_WHEEL=65536 };
 enum { INPUT_BINDING_COUNT=sizeof input_bindings/sizeof *input_bindings };
 _Static_assert(INPUT_BINDING_COUNT<64,"input binding mask too small");
@@ -855,9 +1154,22 @@ static void forward_car_controls(const unsigned char *p,size_t n){
    int mapped=i<sizeof input_bindings/sizeof *input_bindings;
    int long_press=value(event,event_size,4,0)!=0;
    int forwarded=0;
-   if(mapped){
-    /* Uconnect VP2 reports VR long-press (0x54, down=1, long=1) without a matching release; signal tap (2).
-     * Long-press on the steering-wheel green Call key (0x10004 -> HookSwitch) hangs up via Telephony Drop (3). */
+   if(state&&(code==0x10001||code==0x10002||((code==0x17||code==0x04)&&long_press))){
+    perf_toggle_requested=1;
+    fprintf(stderr,"AA_PERF_TOGGLE code=0x%x long=%d\n",code,long_press);
+    session_trace("AA_PERF_TOGGLE code=0x%x long=%d",code,long_press);
+   }else if(mapped&&input_bindings[i].type!=0){
+    /* Short press on steering-wheel Call button (0x10004) toggles 3.5" cluster exclusive OBD telemetry
+     * vs CarPlay media metadata, while still forwarding HookSwitch (0x21,1) so incoming calls answer normally.
+     * Long press on Call (0x10004) hangs up via Telephony Drop (3). */
+    if(state&&code==0x10004&&!long_press){
+     cluster_obd_mode=(cluster_obd_mode+1)%4;
+     cluster_obd_dirty=1;
+     cluster_obd_chime=cluster_obd_mode?1:2;
+     fprintf(stderr,"AA_CLUSTER_OBD_MODE enabled=%d\n",cluster_obd_mode);
+     session_trace("AA_CLUSTER_OBD_MODE enabled=%d",cluster_obd_mode);
+    }
+    /* Uconnect VP2 reports VR long-press (0x54, down=1, long=1) without a matching release; signal tap (2). */
     unsigned char val=0;
     if(state){
      if(input_bindings[i].type==0x22&&long_press)val=2;
@@ -1000,9 +1312,87 @@ static void parse_sensor_batch(const unsigned char *p,size_t n){
      session_trace("AA_SPEED n=%u speed_e3=%d fwd=%d",sensor_speed_count,speed_e3,forwarded);
     }
    }
+  }else if(t==7){
+   /* ParkingBrakeData: 1=parking_brake (bool) */
+   static int last_pb=-1;
+   int pb=(value(b,l,1,0)!=0)?1:0;
+   if(pb!=last_pb){
+    last_pb=pb;
+    session_trace("AA_PARKING_BRAKE engaged=%d",pb);
+    const char *sock=getenv("AA_VIDEO_SOCKET");
+    if(sock&&*sock){
+     char path[512];
+     if(snprintf(path,sizeof path,"%s.parked",sock)<(int)sizeof path){
+      FILE *f=fopen(path,"w");
+      if(f){fprintf(f,"%d\n",pb);fclose(f);}
+     }
+    }
+   }
   }else if(t==10){
    /* NightModeData: 1=is_night */
    update_night_mode(value(b,l,1,0)!=0);
+  }else if(t==13){
+   /* DrivingStatusData: 1=status bitmask (0=UNRESTRICTED -> handbrake/parked on Uconnect VP2) */
+   static int last_drv=-1;
+   int drv=(int)value(b,l,1,0);
+   if(drv!=last_drv){
+    last_drv=drv;
+    session_trace("AA_DRIVING_STATUS status=%d",drv);
+    /* Only write .parked from DRIVING_STATUS if dedicated PARKING_BRAKE sensor isn't advertised */
+    if(!(sensor_mask&(1u<<7))){
+     const char *sock=getenv("AA_VIDEO_SOCKET");
+     if(sock&&*sock){
+      char path[512];
+      if(snprintf(path,sizeof path,"%s.parked",sock)<(int)sizeof path){
+       FILE *f=fopen(path,"w");
+       if(f){fprintf(f,"%d\n",drv==0?1:0);fclose(f);}
+      }
+     }
+    }
+   }
+  }else if(t==20){
+   /* GyroscopeData: 1=rotation_speed_x_e3, 2=y_e3, 3=z_e3 (millirad/s) */
+   static uint64_t gyro_file_at;
+   static unsigned gyro_seen;
+   int32_t gx=(int32_t)(uint32_t)value(b,l,1,0);
+   int32_t gy=(int32_t)(uint32_t)value(b,l,2,0);
+   int32_t gz=(int32_t)(uint32_t)value(b,l,3,0);
+   uint64_t now=now_us();
+   if(gyro_seen<5||((gx||gy||gz)&&gyro_seen%200==0)){
+    session_trace("AA_GYRO_RAW n=%u x_e3=%d y_e3=%d z_e3=%d",gyro_seen,gx,gy,gz);
+   }
+   gyro_seen++;
+   if(!gyro_file_at||now-gyro_file_at>=80000ULL){
+    static char gyro_path[512],gyro_tmp[520];
+    static int gyro_path_ready;
+    gyro_file_at=now;
+    if(!gyro_path_ready){
+     gyro_path_ready=1;
+     const char *sock=getenv("AA_VIDEO_SOCKET");
+     if(sock&&*sock){
+      if(snprintf(gyro_path,sizeof gyro_path,"%s.gyro.json",sock)>=(int)sizeof gyro_path||
+         snprintf(gyro_tmp,sizeof gyro_tmp,"%s.gyro.json.tmp",sock)>=(int)sizeof gyro_tmp){
+       gyro_path[0]=0;
+      }
+     }
+    }
+    if(gyro_path[0]){
+     FILE *f=fopen(gyro_tmp,"w");
+     if(f){
+      fprintf(f,"{\"x_e3\":%d,\"y_e3\":%d,\"z_e3\":%d,\"ts\":%llu}\n",
+       gx,gy,gz,(unsigned long long)time(NULL));
+      fclose(f);
+      rename(gyro_tmp,gyro_path);
+     }
+    }
+   }
+  }else if(t==21){
+   /* GpsSatelliteData: 1=number_in_use, 2=number_in_view */
+   static unsigned sat_seen;
+   unsigned in_use=(unsigned)value(b,l,1,0),in_view=(unsigned)value(b,l,2,0);
+   if(sat_seen++%60==0){
+    session_trace("AA_GPS_SAT use=%u view=%u",in_use,in_view);
+   }
   }
  }
 }
@@ -1164,6 +1554,28 @@ struct dashboard_picture {
 static struct dashboard_picture menu_picture,wait_picture;
 
 enum projection_screen { PROJECTION_MENU, PROJECTION_WAITING, PROJECTION_CARPLAY };
+static void publish_projection_screen(enum projection_screen s){
+ static int last_published=-1;
+ static char screen_path[512];
+ static int screen_path_ready;
+ if((int)s==last_published)return;
+ last_published=(int)s;
+ if(!screen_path_ready){
+  screen_path_ready=1;
+  const char *sock=getenv("AA_VIDEO_SOCKET");
+  if(sock&&*sock){
+   if(snprintf(screen_path,sizeof screen_path,"%s.screen",sock)>=(int)sizeof screen_path)screen_path[0]=0;
+  }
+ }
+ if(!screen_path[0])return;
+ const char *name=s==PROJECTION_CARPLAY?"carplay\n":(s==PROJECTION_WAITING?"waiting\n":"menu\n");
+ int sfd=open(screen_path,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644);
+ if(sfd>=0){
+  ssize_t wr=write(sfd,name,strlen(name));
+  (void)wr;
+  close(sfd);
+ }
+}
 
 static enum projection_screen initial_projection_screen(int dashboard_enabled){
  return dashboard_enabled?PROJECTION_MENU:PROJECTION_WAITING;
@@ -1589,6 +2001,7 @@ int main(int argc,char **argv){
     else if(dashboard_enabled&&event==9&&screen==PROJECTION_CARPLAY){
      alert_flash_return=1;screen=PROJECTION_MENU;dashboard_visible=DASHBOARD_NONE;menu_picture.changed=1;
      codec_config_pending=1;
+     alert_play_chime(3,now_us(),start);
      session_trace("ALERT_FLASH_SHOW");
     }else if(event==10&&alert_flash_return&&screen==PROJECTION_MENU){
      alert_flash_return=0;screen=PROJECTION_WAITING;dashboard_visible=0;next_waiting=0;
@@ -1614,7 +2027,7 @@ int main(int argc,char **argv){
     }
    }
   }
-  {uint64_t pump_now=now_us();audio_pump(pump_now,start);guidance_pump(pump_now,start);}
+  {uint64_t pump_now=now_us();publish_projection_screen(screen);audio_pump(pump_now,start);guidance_pump(pump_now,start);cluster_obd_pump(pump_now);if(cluster_obd_chime){int k=cluster_obd_chime;cluster_obd_chime=0;alert_play_chime(k,pump_now,start);}}
   /* Without video focus the relay must still be drained, or its 2 s write timeout ends CarPlay video. */
   if(live_listener>=0&&(!(running&&focused)||screen==PROJECTION_MENU)){size_t dl;uint64_t ds;unsigned dropped=0;
    while(dropped<8&&next_live_frame(&dl,&ds)){live_used=0;dropped++;}
@@ -1700,12 +2113,12 @@ int main(int argc,char **argv){
   if(rx_ch==video_ch&&id==0x8004){if(++video_acks<=5||!(video_acks%50))session_trace("RX video ack n=%u",video_acks);}
   else if(!(rx_ch==mic_channel&&id<2)&&!(rx_ch==audio_channel&&(id==0x8004||id==0x800b))&&!(rx_ch==guidance_channel&&(id==0x8004||id==0x800b))&&!(rx_ch==input_channel&&id==0x8001)&&!(rx_ch==sensor_channel&&id==0x8003)&&!(rx_ch==0&&id==0x0b&&ping_seen++%10))session_trace("RX ch=%d id=%04x len=%zu %s",rx_ch,id,len,hex16(body,len));
   if(rx_ch==0&&id==4){unsigned char name[]={0x22,10,'C','a','r','F','l','u','x','o','i','d'};send_msg(0,11,5,name,sizeof name);}
-  else if(rx_ch==0&&id==6){char bt_mac[18]={0};input_channel=find_input(body,len,&input_offer);video_ch=find_video(body,len);audio_channel=live_listener>=0?find_media_audio(body,len):-1;guidance_channel=live_listener>=0?find_guidance_audio(body,len):-1;mic_channel=live_listener>=0?find_microphone(body,len):-1;media_status_channel=live_listener>=0?find_media_status(body,len):-1;sensor_channel=live_listener>=0?find_sensor(body,len,&sensor_mask):-1;int has_bt=live_listener>=0&&find_bluetooth_mac(body,len,bt_mac);if(live_listener>=0&&selected_codec!=3){fprintf(stderr,"Live CarPlay requires an H264 receiver\n");return 1;}if(video_ch<0){fprintf(stderr,"No H264 video service\n");return 1;}fprintf(stderr,"Selected video service=%d codec=%d AA_DISPLAY=%ux%u\n",video_ch,selected_codec,display_width,display_height);
- load_waiting_video();index_waiting_units();session_trace("SERVICES video=%d input=%d audio=%d guidance=%d mic=%d media_st=%d sensor=%d(0x%x) bt=%s waiting_units=%d margins=%ux%u",video_ch,input_channel,audio_channel,guidance_channel,mic_channel,media_status_channel,sensor_channel,sensor_mask,has_bt?bt_mac:"none",waiting_units,video_margin_w,video_margin_h);
+  else if(rx_ch==0&&id==6){char bt_mac[18]={0};dump_service_discovery(body,len);input_channel=find_input(body,len,&input_offer);video_ch=find_video(body,len);audio_channel=live_listener>=0?find_media_audio(body,len):-1;guidance_channel=live_listener>=0?find_guidance_audio(body,len):-1;alert_channel=live_listener>=0?find_alert_audio(body,len):-1;mic_channel=live_listener>=0?find_microphone(body,len):-1;media_status_channel=live_listener>=0?find_media_status(body,len):-1;sensor_channel=live_listener>=0?find_sensor(body,len,&sensor_mask):-1;int has_bt=live_listener>=0&&find_bluetooth_mac(body,len,bt_mac);if(live_listener>=0&&selected_codec!=3){fprintf(stderr,"Live CarPlay requires an H264 receiver\n");return 1;}if(video_ch<0){fprintf(stderr,"No H264 video service\n");return 1;}fprintf(stderr,"Selected video service=%d codec=%d AA_DISPLAY=%ux%u\n",video_ch,selected_codec,display_width,display_height);
+ load_waiting_video();index_waiting_units();session_trace("SERVICES video=%d input=%d audio=%d guidance=%d alert=%d mic=%d media_st=%d sensor=%d(0x%x) bt=%s waiting_units=%d margins=%ux%u",video_ch,input_channel,audio_channel,guidance_channel,alert_channel,mic_channel,media_status_channel,sensor_channel,sensor_mask,has_bt?bt_mac:"none",waiting_units,video_margin_w,video_margin_h);
  for(size_t o=0;o<len;o+=48)session_trace("SDR %zu %s",o,hex64(body+o,len-o<48?len-o:48));
  if(getenv("AA_VIDEO_SOCKET")){char path[4096];snprintf(path,sizeof path,"%s.display",getenv("AA_VIDEO_SOCKET"));FILE *display=fopen(path,"w");if(!display)die("Display negotiation file");fprintf(display,"%u %u %u %u\n",display_width,display_height,video_margin_w,video_margin_h);fclose(display);
   if(has_bt){snprintf(path,sizeof path,"%s.btmac",getenv("AA_VIDEO_SOCKET"));FILE *bf=fopen(path,"w");if(bf){fprintf(bf,"%s\n",bt_mac);fclose(bf);}fprintf(stderr,"AA_BT_MAC mac=%s\n",bt_mac);}
- }if(selected_codec==7){char path[4096];snprintf(path,sizeof path,"%s.hevc",argv[5]);FILE *hf=fopen(path,"rb");if(!hf)die("HEVC test frame");vn=fread(video,1,sizeof video,hf);if(!vn||!feof(hf)){fclose(hf);return 1;}fclose(hf);}open_video(video_ch);if(input_channel>0)open_video(input_channel);if(audio_channel>0)open_video(audio_channel);if(guidance_channel>0)open_video(guidance_channel);if(mic_channel>0)open_video(mic_channel);if(media_status_channel>0)open_video(media_status_channel);if(sensor_channel>0)open_video(sensor_channel);}
+ }if(selected_codec==7){char path[4096];snprintf(path,sizeof path,"%s.hevc",argv[5]);FILE *hf=fopen(path,"rb");if(!hf)die("HEVC test frame");vn=fread(video,1,sizeof video,hf);if(!vn||!feof(hf)){fclose(hf);return 1;}fclose(hf);}open_video(video_ch);if(input_channel>0)open_video(input_channel);if(audio_channel>0)open_video(audio_channel);if(guidance_channel>0)open_video(guidance_channel);if(alert_channel>0)open_video(alert_channel);if(mic_channel>0)open_video(mic_channel);if(media_status_channel>0)open_video(media_status_channel);if(sensor_channel>0)open_video(sensor_channel);}
   else if(rx_ch==0&&id==11){if(ping_seen==1)fprintf(stderr,"AA_PING_RX active\n");send_msg(0,11,12,body,len);}
   else if(rx_ch==0&&id==0x13)audio_on_focus_at((unsigned)value(body,len,1,0),now_us());
   else if(rx_ch==0&&id==15){fprintf(stderr,"AA_BYEBYE_RX reason=%llu\n",(unsigned long long)value(body,len,1,0));send_msg(0,11,16,"",0);break;}
@@ -1757,6 +2170,9 @@ int main(int argc,char **argv){
   else if(rx_ch==guidance_channel&&id==0x8003)guidance_on_config(body,len);
   else if(rx_ch==guidance_channel&&id==0x8004)guidance_on_ack(body,len);
   else if(rx_ch==guidance_channel&&id==0x800b){if(guidance_underflows++%25==0)session_trace("RX guidance underflow n=%u sent=%u acks=%u",guidance_underflows,guidance_sent,guidance_acks);}
+  else if(rx_ch==alert_channel&&id==8){unsigned char setup[]={8,1};send_msg(alert_channel,11,0x8000,setup,sizeof setup);}
+  else if(rx_ch==alert_channel&&id==0x8003)alert_on_config(body,len);
+  else if(rx_ch==alert_channel&&id==0x8004){int ack=(int)value(body,len,2,1);alert_unacked=ack>alert_unacked?0:alert_unacked-ack;}
   else if(rx_ch==sensor_channel&&id==8){
    if(value(body,len,1,999)==0)sensor_subscribe();
    else session_trace("AA_SENSOR_REJECTED %s",hex16(body,len));
@@ -1785,7 +2201,24 @@ int main(int argc,char **argv){
    session_trace("AA_INPUT_BINDING_STATUS status=%d",status);
    if(status)fprintf(stderr,"AA_INPUT_BINDING_REJECTED status=%d\n",status);
   }
-  else if(rx_ch==input_channel&&id==0x8001){forward_car_controls(body,len);forward_touch(body,len);}
+  else if(rx_ch==input_channel&&id==0x8001){
+   forward_car_controls(body,len);
+   if(perf_toggle_requested&&dashboard_enabled){
+    perf_toggle_requested=0;
+    if(screen==PROJECTION_CARPLAY){
+     dashboard_touch(0xFE,0,0);
+     screen=PROJECTION_MENU;dashboard_visible=DASHBOARD_NONE;menu_picture.changed=1;
+     codec_config_pending=1;
+     session_trace("PERF_TOGGLE_SHOW");
+    }else if(screen==PROJECTION_MENU){
+     screen=PROJECTION_WAITING;dashboard_visible=0;next_waiting=0;
+     need_idr=1;codec_config_pending=1;
+     if(live_peer>=0)request_keyframe();
+     session_trace("PERF_TOGGLE_CARPLAY");
+    }
+   }
+   forward_touch(body,len);
+  }
   else if(rx_ch==video_ch&&id==8){if(value(body,len,1,999)!=0){fprintf(stderr,"Channel open rejected\n");return 1;}unsigned char setup[]={8,(unsigned char)selected_codec};send_msg(video_ch,11,0x8000,setup,sizeof setup);}
   else if(rx_ch==video_ch&&id==0x8003){if(value(body,len,1,0)!=2){fprintf(stderr,"Video not ready\n");return 1;}uint64_t announced=value(body,len,2,1);max_unacked=video_window(announced);session_trace("VIDEO_READY window=%d announced=%llu",max_unacked,(unsigned long long)announced);unsigned char begin[]={8,1,16,(unsigned char)selected_video_config},focus[]={16,1};send_msg(video_ch,11,0x8001,begin,sizeof begin);send_msg(video_ch,11,0x8007,focus,sizeof focus);running=1;}
   else if(rx_ch==video_ch&&id==0x8008){focused=value(body,len,1,0)==1;
