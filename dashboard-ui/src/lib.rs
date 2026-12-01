@@ -8,6 +8,7 @@
 
 pub mod h264_align;
 pub mod qr;
+pub mod radar_voice;
 pub mod state;
 
 use std::{
@@ -209,6 +210,26 @@ fn sync_ui(ui: &DashboardWindow, ctrl: &DashboardController, waiting: bool) {
     ui.set_alert_flash_severity(flash.severity.into());
     ui.set_alert_flash_title(flash.title.into());
     ui.set_alert_flash_subtitle(flash.subtitle.into());
+
+    let radar = ctrl.active_radar_alert();
+    ui.set_radar_alert_active(radar.active);
+    ui.set_radar_alert_overspeed(radar.overspeed);
+    ui.set_radar_alert_kind(radar.kind.into());
+    ui.set_radar_alert_kind_label(radar.kind_label.into());
+    ui.set_radar_alert_limit(radar.limit_text.into());
+    ui.set_radar_alert_distance(radar.distance_text.into());
+    ui.set_radar_alert_speed(radar.speed_text.into());
+    ui.set_radar_alert_progress(radar.progress);
+    ui.set_radar_db_count(radar.db_count);
+
+    let section = ctrl.active_section_radar();
+    ui.set_section_radar_active(section.active);
+    ui.set_section_radar_overspeed(section.overspeed);
+    ui.set_section_radar_avg(section.avg_speed_text.into());
+    ui.set_section_radar_limit(section.limit_text.into());
+    ui.set_section_radar_inst(section.inst_speed_text.into());
+    ui.set_section_radar_remaining(section.remaining_text.into());
+    ui.set_section_radar_progress(section.progress);
 
     let summary = ctrl.active_trip_summary();
     ui.set_trip_summary_active(summary.active);
@@ -418,6 +439,28 @@ fn wire_callbacks(
         ui.on_dismiss_trip_summary(move || {
             let mut c = ctrl.borrow_mut();
             c.dismiss_trip_summary();
+            refresh(&c, false);
+            *dirty.borrow_mut() = true;
+        });
+    }
+    {
+        let ctrl = ctrl.clone();
+        let dirty = dirty.clone();
+        let refresh = refresh.clone();
+        ui.on_cycle_section_limit(move || {
+            let mut c = ctrl.borrow_mut();
+            c.cycle_section_limit();
+            refresh(&c, false);
+            *dirty.borrow_mut() = true;
+        });
+    }
+    {
+        let ctrl = ctrl.clone();
+        let dirty = dirty.clone();
+        let refresh = refresh.clone();
+        ui.on_dismiss_section_radar(move || {
+            let mut c = ctrl.borrow_mut();
+            c.dismiss_section_radar();
             refresh(&c, false);
             *dirty.borrow_mut() = true;
         });
@@ -734,7 +777,7 @@ impl PersistentH264Encoder {
                 "-tune",
                 "zerolatency",
                 "-crf",
-                "22",
+                "16",
                 "-profile:v",
                 "high",
                 "-threads",
@@ -890,7 +933,7 @@ fn encode_h264_oneshot(
             "-preset",
             "ultrafast",
             "-crf",
-            "21",
+            "16",
             "-profile:v",
             "high",
             "-threads",
@@ -1210,10 +1253,14 @@ pub fn run_daemon(paths: Paths) -> Result<(), String> {
             }
         }
 
-        // Continuous background alert-flash & end-of-trip summary check (4 Hz — cuts idle Pi CPU/I/O by 12.5x!)
+        // Continuous background alert-flash, live radar countdown & end-of-trip summary check (4 Hz)
         let alert_ctrl_ev = if last_alert_poll.elapsed() >= Duration::from_millis(250) {
             last_alert_poll = Instant::now();
-            let (_, ev) = ctrl.borrow().poll_alert_flash();
+            let c = ctrl.borrow();
+            let (_, ev) = c.poll_alert_flash();
+            if c.active_radar_alert().active || (!carplay_foreground && c.active_section_radar().active) {
+                need_publish = true;
+            }
             ev
         } else {
             None
@@ -1358,6 +1405,129 @@ pub fn render_screenshots(out_dir: &Path, logo_path: Option<&Path>) -> Result<()
         .map_err(|e| format!("save {}: {e}", dest.display()))?;
     println!("Saved {}", dest.display());
 
+    // 8, 9 & 10. Real Fake GPS Lufop Radar Approach HUD Simulations using real speedcam.txt EURO+ format
+    let _ = fs::write(
+        tmp.join("speedcam.txt"),
+        "X,Y,TYPE,SPEED,DIRTYPE,DIRECTION\n\
+         4.892000,45.764000,1,90,2,0\n\
+         4.892000,45.764000,69,0,1,90\n\
+         4.892000,45.800000,1,90,1,0\n\
+         4.892000,45.840000,69,0,2,0\n",
+    );
+    let mut sim_ctrl = DashboardController::new(
+        Paths {
+            settings: tmp.clone(),
+            assets: Path::new("assets/waiting").to_path_buf(),
+            runtime: tmp.clone(),
+            bridge: tmp.clone(),
+        },
+        true,
+    );
+    let deg_per_m = 1.0 / 111_195.0;
+
+    // Scenario A: Normal approach at 88 km/h toward Fixed 90 radar (snapshot at ~340 m during live countdown!)
+    let obd_88 = obd_warm.replace("\"speed_kmh\":118", "\"speed_kmh\":88");
+    let _ = fs::write(tmp.join("obd.json"), &obd_88);
+    for d_m in (300..=1100).rev().step_by(40) {
+        let car_lat = 45.764000 - (d_m as f64) * deg_per_m;
+        let _ = fs::write(
+            tmp.join("video.sock.gps.json"),
+            format!(r#"{{"lat":{car_lat:.6},"lon":4.892000,"speed_kmh":88.0,"bearing":0.0}}"#),
+        );
+        std::thread::sleep(Duration::from_millis(2));
+        let _ = sim_ctrl.poll_alert_flash();
+    }
+    let r_norm = sim_ctrl.active_radar_alert();
+    println!("FAKE_GPS_NORMAL live HUD -> active={} dist={} limit={} speed={} label={}", r_norm.active, r_norm.distance_text, r_norm.limit_text, r_norm.speed_text, r_norm.kind_label);
+    sync_ui(&ui, &sim_ctrl, false);
+    ui.set_oem_name("Fiat".into());
+    ui.set_day_mode(false);
+    let rgb = render_rgb24(&window, 800, 480, &mut pixel_buf);
+    let img = image::RgbImage::from_raw(800, 480, rgb).ok_or_else(|| "failed to build RgbImage".to_string())?;
+    let dest = out_dir.join("09_radar_lufop_normal.png");
+    img.save(&dest).map_err(|e| format!("save {}: {e}", dest.display()))?;
+    println!("Saved {}", dest.display());
+
+    sim_ctrl.dismiss_alert_flash();
+
+    // Scenario B: Overspeed approach at 104 km/h toward Fixed 90 radar (snapshot at ~260 m -> RED RALENTIR!)
+    let obd_104 = obd_warm.replace("\"speed_kmh\":118", "\"speed_kmh\":104");
+    let _ = fs::write(tmp.join("obd.json"), &obd_104);
+    for d_m in (260..=1100).rev().step_by(40) {
+        let car_lat = 45.800000 - (d_m as f64) * deg_per_m;
+        let _ = fs::write(
+            tmp.join("video.sock.gps.json"),
+            format!(r#"{{"lat":{car_lat:.6},"lon":4.892000,"speed_kmh":104.0,"bearing":0.0}}"#),
+        );
+        std::thread::sleep(Duration::from_millis(2));
+        let _ = sim_ctrl.poll_alert_flash();
+    }
+    let r_over = sim_ctrl.active_radar_alert();
+    println!("FAKE_GPS_OVERSPEED live HUD -> active={} overspeed={} dist={} limit={} speed={}", r_over.active, r_over.overspeed, r_over.distance_text, r_over.limit_text, r_over.speed_text);
+    sync_ui(&ui, &sim_ctrl, false);
+    ui.set_oem_name("Fiat".into());
+    ui.set_day_mode(false);
+    let rgb = render_rgb24(&window, 800, 480, &mut pixel_buf);
+    let img = image::RgbImage::from_raw(800, 480, rgb).ok_or_else(|| "failed to build RgbImage".to_string())?;
+    let dest = out_dir.join("10_radar_lufop_survitesse.png");
+    img.save(&dest).map_err(|e| format!("save {}: {e}", dest.display()))?;
+    println!("Saved {}", dest.display());
+
+    sim_ctrl.dismiss_alert_flash();
+
+    // Scenario C: Red Light Camera (TYPE 69) in town at 46 km/h -> Traffic Light HUD!
+    let obd_46 = obd_warm.replace("\"speed_kmh\":118", "\"speed_kmh\":46");
+    let _ = fs::write(tmp.join("obd.json"), &obd_46);
+    for d_m in (180..=700).rev().step_by(40) {
+        let car_lat = 45.840000 - (d_m as f64) * deg_per_m;
+        let _ = fs::write(
+            tmp.join("video.sock.gps.json"),
+            format!(r#"{{"lat":{car_lat:.6},"lon":4.892000,"speed_kmh":46.0,"bearing":0.0}}"#),
+        );
+        std::thread::sleep(Duration::from_millis(2));
+        let _ = sim_ctrl.poll_alert_flash();
+    }
+    let r_feu = sim_ctrl.active_radar_alert();
+    println!("FAKE_GPS_REDLIGHT live HUD -> active={} kind={} dist={} label={}", r_feu.active, r_feu.kind, r_feu.distance_text, r_feu.kind_label);
+    sync_ui(&ui, &sim_ctrl, false);
+    ui.set_oem_name("Fiat".into());
+    ui.set_day_mode(false);
+    let rgb = render_rgb24(&window, 800, 480, &mut pixel_buf);
+    let img = image::RgbImage::from_raw(800, 480, rgb).ok_or_else(|| "failed to build RgbImage".to_string())?;
+    let dest = out_dir.join("11_radar_lufop_feu_rouge.png");
+    img.save(&dest).map_err(|e| format!("save {}: {e}", dest.display()))?;
+    println!("Saved {}", dest.display());
+
+    sim_ctrl.dismiss_alert_flash();
+
+    // Scenario D: Compact Radar Tronçon Banner on Home tab (average speed live tracking!)
+    let _ = fs::write(tmp.join("obd.json"), obd_warm);
+    sim_ctrl.active_page = "home".into();
+    sim_ctrl.trigger_demo_section_radar(false);
+    sync_ui(&ui, &sim_ctrl, false);
+    ui.set_oem_name("Fiat".into());
+    ui.set_day_mode(false);
+    let rgb = render_rgb24(&window, 800, 480, &mut pixel_buf);
+    let img = image::RgbImage::from_raw(800, 480, rgb).ok_or_else(|| "failed to build RgbImage".to_string())?;
+    let dest = out_dir.join("12_radar_troncon_bandeau.png");
+    img.save(&dest).map_err(|e| format!("save {}: {e}", dest.display()))?;
+    println!("Saved {}", dest.display());
+
+    // Scenario E: Compact Radar Tronçon Banner on Perf tab in OVERSPEED (red!)
+    sim_ctrl.active_page = "perf".into();
+    sim_ctrl.perf_tab = "corsa".into();
+    sim_ctrl.trigger_demo_section_radar(true);
+    sync_ui(&ui, &sim_ctrl, false);
+    ui.set_oem_name("Fiat".into());
+    ui.set_day_mode(false);
+    let rgb = render_rgb24(&window, 800, 480, &mut pixel_buf);
+    let img = image::RgbImage::from_raw(800, 480, rgb).ok_or_else(|| "failed to build RgbImage".to_string())?;
+    let dest = out_dir.join("13_radar_troncon_survitesse.png");
+    img.save(&dest).map_err(|e| format!("save {}: {e}", dest.display()))?;
+    println!("Saved {}", dest.display());
+
+    sim_ctrl.dismiss_section_radar();
+
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
@@ -1422,7 +1592,10 @@ pub fn run_preview(logo_path: Option<&Path>) -> Result<(), String> {
                     }
                 }
                 let c = ctrl_poll.borrow();
-                let _ = c.poll_alert_flash();
+                let (_, ev) = c.poll_alert_flash();
+                if let Some(code) = ev {
+                    play_preview_chime(code);
+                }
                 sync_ui(&w, &c, false);
                 w.set_oem_name("Fiat".into());
             }
@@ -1430,6 +1603,93 @@ pub fn run_preview(logo_path: Option<&Path>) -> Result<(), String> {
     );
 
     ui.run().map_err(|e| format!("ui.run: {e}"))
+}
+
+/// Plays the exact matching Pi radar/alert tone on macOS/Linux desktop during `--preview` simulation.
+#[cfg(feature = "preview")]
+fn play_preview_chime(ev: u8) {
+    let kind: u8 = match ev {
+        11 => 4, // Radar approach double chime (880 -> 1175 Hz)
+        12 => 5, // Radar overspeed urgent triple beep (1480 / 1760 / 1760 Hz)
+        13 => 6, // Radar passed soft descending confirmation (1046 -> 784 Hz)
+        14 => 7, // 200m -> 0m gentle repeating tick (988 Hz, 55 ms)
+        15 => 8, // 200m -> 0m overspeed repeating tick (1318 Hz, 70 ms)
+        _ => return,
+    };
+    std::thread::spawn(move || {
+        let rate: u32 = 16_000;
+        let ms: u32 = match kind {
+            5 => 390,
+            4 => 320,
+            6 => 160,
+            8 => 70,
+            7 => 55,
+            _ => 150,
+        };
+        let total = (rate * ms / 1000) as usize;
+        let mut pcm = Vec::with_capacity(total * 2);
+        let mut phase: f64 = 0.0;
+        for s in 0..total {
+            let t_ms = (s as u32) * 1000 / rate;
+            let (freq, seg_pos, seg_len, gain): (f64, u32, u32, f64) = match kind {
+                4 => {
+                    if t_ms < 115 { (880.0, t_ms, 115, 0.52) }
+                    else if t_ms >= 170 { (1175.0, t_ms - 170, 150, 0.52) }
+                    else { (0.0, 0, 1, 0.0) }
+                }
+                5 => {
+                    if t_ms < 90 { (1480.0, t_ms, 90, 0.62) }
+                    else if (145..235).contains(&t_ms) { (1760.0, t_ms - 145, 90, 0.62) }
+                    else if t_ms >= 290 { (1760.0, t_ms - 290, 100, 0.62) }
+                    else { (0.0, 0, 1, 0.0) }
+                }
+                6 => {
+                    if t_ms < 75 { (1046.0, t_ms, 75, 0.35) }
+                    else { (784.0, t_ms - 75, 85, 0.35) }
+                }
+                7 => (988.0, t_ms, ms, 0.28),
+                8 => (1318.0, t_ms, ms, 0.44),
+                _ => (if t_ms < ms / 2 { 880.0 } else { 1175.0 }, t_ms, ms, 0.45),
+            };
+            let v = if freq > 0.0 {
+                phase += 2.0 * std::f64::consts::PI * freq / f64::from(rate);
+                let fade = 10u32.min((seg_len / 3).max(1));
+                let env = if seg_pos < fade {
+                    f64::from(seg_pos) / f64::from(fade)
+                } else if seg_pos + fade > seg_len {
+                    f64::from(seg_len.saturating_sub(seg_pos)) / f64::from(fade)
+                } else {
+                    1.0
+                };
+                (phase.sin() * env * gain * 32_000.0) as i16
+            } else {
+                0i16
+            };
+            pcm.extend_from_slice(&v.to_le_bytes());
+        }
+        let data_len = pcm.len() as u32;
+        let mut wav = Vec::with_capacity(44 + pcm.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        let path = std::env::temp_dir().join(format!("cfx-chime-{kind}.wav"));
+        if fs::write(&path, wav).is_ok() {
+            #[cfg(target_os = "macos")]
+            let _ = Command::new("afplay").arg(&path).status();
+            #[cfg(target_os = "linux")]
+            let _ = Command::new("aplay").arg("-q").arg(&path).status();
+        }
+    });
 }
 
 /// Self-test: verify headless Slint software rendering works cleanly in memory.

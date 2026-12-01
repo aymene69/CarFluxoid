@@ -452,6 +452,26 @@ export component DashboardWindow inherits Window {
     in property <string> alert-flash-title: "";
     in property <string> alert-flash-subtitle: "";
 
+    // Live Autonomous Radar Approach HUD overlay (7" Uconnect, Coyote/Waze style)
+    in property <bool> radar-alert-active: false;
+    in property <bool> radar-alert-overspeed: false;
+    in property <string> radar-alert-kind: "fixe"; // "fixe" | "section" | "redlight"
+    in property <string> radar-alert-kind-label: "RADAR FIXE";
+    in property <string> radar-alert-limit: "90";
+    in property <string> radar-alert-distance: "450 m";
+    in property <string> radar-alert-speed: "88 km/h";
+    in property <float> radar-alert-progress: 0.35;
+    in property <int> radar-db-count: 0;
+
+    // Compact Live Section Radar (Radar Tronçon) Banner across Home / Perf / Stations
+    in property <bool> section-radar-active: false;
+    in property <bool> section-radar-overspeed: false;
+    in property <string> section-radar-avg: "108 km/h";
+    in property <string> section-radar-limit: "110";
+    in property <string> section-radar-inst: "104 km/h";
+    in property <string> section-radar-remaining: "SORTIE 2,1 km";
+    in property <float> section-radar-progress: 0.4;
+
     // 15-second Automatic End-of-Trip Summary overlay (Porsche / Audi style at engine shutoff)
     in property <bool> trip-summary-active: false;
     in property <string> trip-summary-distance: "0,0 km";
@@ -480,6 +500,8 @@ export component DashboardWindow inherits Window {
     callback toggle-valet-mode();
     callback dismiss-alert();
     callback dismiss-trip-summary();
+    callback cycle-section-limit();
+    callback dismiss-section-radar();
     callback test-alert-flash();
     callback start-carplay();
     callback restart-carplay();
@@ -847,6 +869,165 @@ export component DashboardWindow inherits Window {
                             y: 4px;
                             source: root.car-logo;
                             image-fit: contain;
+                        }
+                    }
+                }
+            }
+
+            // COMPACT LIVE SECTION RADAR (RADAR TRONÇON) BANNER — visible on Home / Perf / Stations
+            if root.section-radar-active && (root.active-page == "home" || root.active-page == "perf" || root.active-page == "stations"): Rectangle {
+                height: 46px;
+                border-radius: 13px;
+                background: root.section-radar-overspeed
+                    ? @linear-gradient(90deg, #4c0916 0%, #2b0610 100%)
+                    : @linear-gradient(90deg, #0c2747 0%, #091c34 100%);
+                border-width: 1.5px;
+                border-color: root.section-radar-overspeed ? #ff2a4b : #3b82f6;
+                clip: true;
+
+                // Bottom thin progress track
+                Rectangle {
+                    x: 0;
+                    y: parent.height - 3px;
+                    width: parent.width;
+                    height: 3px;
+                    background: #ffffff.transparentize(0.88);
+
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: parent.width * max(0.03, min(1.0, root.section-radar-progress));
+                        height: 3px;
+                        background: root.section-radar-overspeed ? #ff4d6a : #38bdf8;
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-bottom: 2px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    // Left: Tappable European limit circle + TRONÇON pill
+                    HorizontalLayout {
+                        spacing: 9px;
+                        alignment: start;
+
+                        // Tap the speed sign to cycle 50 / 70 / 80 / 90 / 110 / 130 km/h
+                        Rectangle {
+                            width: 34px;
+                            height: 34px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 17px;
+                            background: lim_ta.pressed ? #e2e8f0 : #ffffff;
+                            border-width: 4px;
+                            border-color: root.section-radar-overspeed ? #dc2626 : #2563eb;
+
+                            Text {
+                                text: root.section-radar-limit;
+                                font-size: root.section-radar-limit.character-count >= 3 ? 11px : 13px;
+                                font-weight: 900;
+                                color: #0b0d12;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            lim_ta := TouchArea {
+                                clicked => { root.cycle-section-limit(); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: root.section-radar-overspeed ? "TRONÇON · RALENTIR" : "RADAR TRONÇON";
+                                font-size: 10px;
+                                font-weight: 800;
+                                letter-spacing: 0.7px;
+                                color: root.section-radar-overspeed ? #fda4af : #7dd3fc;
+                            }
+                            Text {
+                                text: root.section-radar-remaining;
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: #f8fafc;
+                            }
+                        }
+                    }
+
+                    // Center: Live Average Speed Hero + Instantaneous Speed
+                    HorizontalLayout {
+                        spacing: 14px;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: center;
+                            Text {
+                                text: "MOY.";
+                                font-size: 11px;
+                                font-weight: 800;
+                                letter-spacing: 0.6px;
+                                color: #94a3b8;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: root.section-radar-avg;
+                                font-size: 20px;
+                                font-weight: 900;
+                                color: root.section-radar-overspeed ? #ff4d6a : #34d399;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 1px;
+                            height: 22px;
+                            y: (parent.height - self.height) / 2;
+                            background: #ffffff.transparentize(0.84);
+                        }
+
+                        HorizontalLayout {
+                            spacing: 5px;
+                            alignment: center;
+                            Text {
+                                text: "INST.";
+                                font-size: 10px;
+                                font-weight: 700;
+                                color: #94a3b8;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: root.section-radar-inst;
+                                font-size: 14px;
+                                font-weight: 700;
+                                color: #e2e8f0;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // Right: Quick dismiss button
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 14px;
+                        background: sec_x.pressed ? #ffffff.transparentize(0.70) : #ffffff.transparentize(0.86);
+
+                        Text {
+                            text: "×";
+                            font-size: 16px;
+                            font-weight: 700;
+                            color: #e2e8f0;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        sec_x := TouchArea {
+                            clicked => { root.dismiss-section-radar(); }
                         }
                     }
                 }
@@ -1406,8 +1587,8 @@ export component DashboardWindow inherits Window {
                     }
                 }
 
-                // BOTTOM NOTICE / PHONE APP REMINDER / WEB BAR
-                Rectangle {
+                // BOTTOM NOTICE / PHONE APP REMINDER / WEB BAR (hidden during active Section Radar to keep zero clipping)
+                if !root.section-radar-active || root.notice != "": Rectangle {
                     height: 30px;
                     border-radius: 9px;
                     background: root.notice != ""
@@ -3715,6 +3896,224 @@ export component DashboardWindow inherits Window {
                     }
                 }
             }
+        }
+    }
+
+    // =========================================================================
+    // FULL-SCREEN LIVE LUFOP RADAR APPROACH HUD (OVER CARPLAY / HOME / PERF)
+    // =========================================================================
+    if root.radar-alert-active && !root.alert-flash-active: Rectangle {
+        x: root.safe-inset-x;
+        y: root.safe-inset-y;
+        width: root.width - root.safe-inset-x * 2;
+        height: root.height - root.safe-inset-y * 2;
+        background: root.radar-alert-overspeed
+            ? @linear-gradient(145deg, #2d050c 0%, #6b0d1e 50%, #1c0308 100%)
+            : root.radar-alert-kind == "section"
+                ? @linear-gradient(145deg, #061830 0%, #0e3260 50%, #051122 100%)
+                : @linear-gradient(145deg, #261604 0%, #4d2c07 50%, #180d02 100%);
+
+        // Main floating radar card
+        Rectangle {
+            x: 28px;
+            y: (parent.height - 296px) / 2;
+            width: parent.width - 56px;
+            height: 296px;
+            border-radius: 26px;
+            background: #090b10.transparentize(0.16);
+            border-width: 3px;
+            border-color: root.radar-alert-overspeed ? #ff2a4b
+                : root.radar-alert-kind == "section" ? #3b82f6
+                : #f59e0b;
+
+            HorizontalLayout {
+                padding-left: 30px;
+                padding-right: 30px;
+                padding-top: 22px;
+                padding-bottom: 22px;
+                spacing: 30px;
+                alignment: center;
+
+                // LEFT: Authentic European Road Sign (Speed Limit / Section / Red Light)
+                VerticalLayout {
+                    width: 172px;
+                    alignment: center;
+
+                    // European speed sign or Red Light sign
+                    Rectangle {
+                        width: 164px;
+                        height: 164px;
+                        border-radius: 82px;
+                        background: root.radar-alert-kind == "redlight" ? #1f1116 : #ffffff;
+                        border-width: 16px;
+                        border-color: root.radar-alert-kind == "section" ? #2563eb : #dc2626;
+
+                        if root.radar-alert-kind != "redlight": Text {
+                            text: root.radar-alert-limit;
+                            font-size: root.radar-alert-limit.character-count >= 3 ? 54px : 66px;
+                            font-weight: 900;
+                            color: #0b0d12;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        if root.radar-alert-kind == "redlight": VerticalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            padding: 20px;
+
+                            HorizontalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 34px; height: 34px; border-radius: 17px;
+                                    background: #ff2a4b;
+                                    border-width: 2px; border-color: #ffffff.transparentize(0.5);
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 26px; height: 26px; border-radius: 13px;
+                                    background: #f59e0b.transparentize(0.55);
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 26px; height: 26px; border-radius: 13px;
+                                    background: #22c55e.transparentize(0.70);
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.radar-alert-kind == "redlight" ? "FEU ROUGE"
+                            : root.radar-alert-kind == "section" ? "MOYENNE"
+                            : "LIMITE KM/H";
+                        font-size: 12px;
+                        font-weight: 800;
+                        letter-spacing: 1.4px;
+                        color: #cbd5e1;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                // RIGHT: Live Distance Countdown, Approach Bar & Speed Comparison
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 10px;
+
+                    // Status pill
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+
+                        Rectangle {
+                            height: 30px;
+                            border-radius: 15px;
+                            background: root.radar-alert-overspeed ? #ff2a4b
+                                : root.radar-alert-kind == "section" ? #2563eb
+                                : #f59e0b;
+
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                alignment: center;
+                                Text {
+                                    text: root.radar-alert-overspeed ? "SURVITESSE · RALENTIR !"
+                                        : "ZONE DE DANGER";
+                                    font-size: 13px;
+                                    font-weight: 800;
+                                    letter-spacing: 1.1px;
+                                    color: root.radar-alert-overspeed ? #ffffff : #090b10;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    // Giant live distance countdown
+                    Text {
+                        text: root.radar-alert-distance;
+                        font-size: 64px;
+                        font-weight: 900;
+                        color: #ffffff;
+                        horizontal-alignment: left;
+                    }
+
+                    // Radar type + direction
+                    Text {
+                        text: root.radar-alert-kind-label;
+                        font-size: 17px;
+                        font-weight: 700;
+                        letter-spacing: 0.8px;
+                        color: root.radar-alert-overspeed ? #fda4af : #fde68a;
+                        horizontal-alignment: left;
+                    }
+
+                    // Live approach progress bar
+                    Rectangle {
+                        height: 14px;
+                        border-radius: 7px;
+                        background: #ffffff.transparentize(0.86);
+                        clip: true;
+
+                        Rectangle {
+                            x: 0;
+                            y: 0;
+                            width: parent.width * max(0.06, min(1.0, root.radar-alert-progress));
+                            height: parent.height;
+                            border-radius: 7px;
+                            background: root.radar-alert-overspeed
+                                ? @linear-gradient(90deg, #f97316 0%, #ff2a4b 100%)
+                                : root.radar-alert-kind == "section"
+                                    ? @linear-gradient(90deg, #38bdf8 0%, #2563eb 100%)
+                                    : @linear-gradient(90deg, #fbbf24 0%, #f97316 100%);
+                        }
+                    }
+
+                    // Bottom speed & dismiss bar
+                    HorizontalLayout {
+                        padding-top: 4px;
+                        spacing: 12px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: "VOTRE VITESSE";
+                                font-size: 12px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: #94a3b8;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: root.radar-alert-speed;
+                                font-size: 22px;
+                                font-weight: 800;
+                                color: root.radar-alert-overspeed ? #ff4d6a : #34d399;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Text {
+                            text: "Touchez pour CarPlay";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: #94a3b8;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        TouchArea {
+            clicked => { root.dismiss-alert(); }
         }
     }
 

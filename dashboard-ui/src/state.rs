@@ -13,6 +13,7 @@ use std::{
 };
 
 const VALID_SIZES: [(u32, u32); 3] = [(800, 480), (1280, 720), (1920, 1080)];
+const BUNDLED_SPEEDCAM: &str = include_str!("../../assets/radars/speedcam.txt");
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -176,9 +177,75 @@ pub struct TripSummaryCard {
     pub status_label: String, // e.g. "Turbo & FAP OK"
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct RadarAlertHud {
+    pub active: bool,
+    pub overspeed: bool,
+    pub kind: String,          // "fixe" | "section" | "redlight"
+    pub kind_label: String,    // e.g. "RADAR FIXE · DOUBLE SENS"
+    pub limit_text: String,    // e.g. "90" | "130" | "FEU" | "TR."
+    pub distance_text: String, // e.g. "450 m"
+    pub speed_text: String,    // e.g. "88 km/h"
+    pub progress: f32,         // 0.0 -> 1.0 as car closes in
+    pub db_count: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SectionRadarHud {
+    pub active: bool,
+    pub overspeed: bool,
+    pub avg_speed_text: String,  // e.g. "108 km/h"
+    pub limit_text: String,      // e.g. "110"
+    pub inst_speed_text: String, // e.g. "104 km/h"
+    pub remaining_text: String,  // e.g. "SORTIE 2,1 km"
+    pub progress: f32,           // 0.0 -> 1.0 across section
+}
+
+#[derive(Clone, Debug)]
+struct RadarCam {
+    id: i64,
+    lat: f64,
+    lon: f64,
+    max_speed: Option<i32>,
+    dir_type: u8,            // 0 = 360°, 1 = single direction (driving bearing), 2 = bidirectional axis
+    azimut: Option<i32>,
+    kind_code: &'static str, // "fixe" | "section" | "redlight"
+    kind_label: String,
+    dir_label: &'static str, // "" | "SENS UNIQUE" | "DOUBLE SENS"
+}
+
+#[derive(Clone, Debug)]
+struct ActiveRadarState {
+    cam_id: i64,
+    hud: RadarAlertHud,
+    entry_radius_m: f64,
+    min_dist_m: f64,
+    passing_until: Option<Instant>,
+    last_seen: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveSectionState {
+    #[allow(dead_code)]
+    entry_cam_id: i64,
+    exit_cam_id: Option<i64>,
+    exit_lat: f64,
+    exit_lon: f64,
+    started_at: Instant,
+    last_tick_at: Instant,
+    last_lat: f64,
+    last_lon: f64,
+    distance_m: f64,
+    target_limit_kmh: i32,
+    last_overspeed_voice_at: Option<Instant>,
+    hud: SectionRadarHud,
+}
+
 #[derive(Debug, Default)]
 struct AlertMonitor {
     active: Option<(AlertFlash, Instant)>,
+    active_radar: Option<ActiveRadarState>,
+    active_section: Option<ActiveSectionState>,
     active_summary: Option<(TripSummaryCard, Instant)>,
     was_dpf_regen: bool,
     warm_armed: bool,
@@ -206,6 +273,18 @@ struct AlertMonitor {
     // mtime-keyed cache for obd.json inside poll_alert_flash (avoids redundant disk reads)
     last_poll_mtime: Option<std::time::SystemTime>,
     last_poll_raw: String,
+    // Autonomous Pi-side Lufop radar alerts (embedded speedcam.txt + live update override)
+    radars: Vec<RadarCam>,
+    radars_loaded: bool,
+    radars_mtime: Option<std::time::SystemTime>,
+    radars_checked_at: Option<Instant>,
+    radar_last_dist: BTreeMap<i64, f64>,
+    radar_last_alert: BTreeMap<i64, Instant>,
+    last_radar_flash_at: Option<Instant>,
+    last_prox_tick_at: Option<Instant>,
+    last_overspeed_voice_at: Option<Instant>,
+    last_gps_mtime: Option<std::time::SystemTime>,
+    last_gps_raw: String,
 }
 
 #[derive(Debug)]
@@ -1562,8 +1641,25 @@ impl DashboardController {
         if let Some((_, started)) = am.active {
             if started.elapsed() >= Duration::from_millis(4500) {
                 am.active = None;
-                if am.active_summary.is_none() {
+                if am.active_summary.is_none() && am.active_radar.is_none() {
                     ctrl_event = Some(10); // ALERT_FLASH_HIDE -> return to CarPlay
+                }
+            }
+        }
+
+        // Auto-expire passing radar HUD after its 2 s hold (even if GPS paused), or stale HUD after 6 s
+        if let Some(ref ar) = am.active_radar {
+            if ar.passing_until.is_some_and(|until| now >= until) {
+                am.active_radar = None;
+                am.last_prox_tick_at = None;
+                am.last_overspeed_voice_at = None;
+                if am.active.is_none() && am.active_summary.is_none() {
+                    ctrl_event = Some(13);
+                }
+            } else if ar.last_seen.elapsed() >= Duration::from_secs(6) {
+                am.active_radar = None;
+                if am.active.is_none() && am.active_summary.is_none() {
+                    ctrl_event = Some(10);
                 }
             }
         }
@@ -1584,7 +1680,7 @@ impl DashboardController {
             return (flash, Some(9));
         }
 
-        // Check manual test flash trigger written by POST /api/alert/test
+        // Check manual test flash trigger written by POST /api/alert/test or POST /api/alert/custom
         let trigger_path = self.paths.bridge.join("alert-test.txt");
         if trigger_path.exists() {
             if let Ok(text) = fs::read_to_string(&trigger_path) {
@@ -1596,14 +1692,26 @@ impl DashboardController {
                     .next()
                     .unwrap_or("Échappement 624 °C · Ne coupez pas le moteur !")
                     .to_string();
-                let flash = AlertFlash {
-                    active: true,
-                    severity,
-                    title,
-                    subtitle,
-                };
-                am.active = Some((flash.clone(), now));
-                return (flash, Some(9));
+                let is_radar = title.contains("ZONE DE DANGER") || title.contains("RADAR");
+                if is_radar
+                    && am
+                        .last_radar_flash_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(15))
+                {
+                    // Pi already flashed this radar natively from synced Lufop radars.tsv -> skip duplicate.
+                } else {
+                    if is_radar {
+                        am.last_radar_flash_at = Some(now);
+                    }
+                    let flash = AlertFlash {
+                        active: true,
+                        severity,
+                        title,
+                        subtitle,
+                    };
+                    am.active = Some((flash.clone(), now));
+                    return (flash, Some(9));
+                }
             }
         }
 
@@ -1724,7 +1832,7 @@ impl DashboardController {
 
             let mut candidate: Option<AlertFlash> = None;
 
-            // 1. FAP Regen rising edge
+            // 1. FAP Regen rising & falling edges (visual only, no voice)
             if dpf_regen && !am.was_dpf_regen {
                 let t = json_num(raw, "dpf_temp_c")
                     .map(|c| format!("Échappement {:.0} °C · Ne coupez pas le moteur !", c))
@@ -1734,6 +1842,13 @@ impl DashboardController {
                     severity: "critical".into(),
                     title: "RÉGÉNÉRATION FAP EN COURS".into(),
                     subtitle: t,
+                });
+            } else if !dpf_regen && am.was_dpf_regen {
+                candidate = Some(AlertFlash {
+                    active: true,
+                    severity: "info".into(),
+                    title: "RÉGÉNÉRATION FAP TERMINÉE".into(),
+                    subtitle: "Nettoyage complet · Vous pouvez couper le moteur".into(),
                 });
             }
             am.was_dpf_regen = dpf_regen;
@@ -1803,7 +1918,123 @@ impl DashboardController {
 
             if let Some(flash) = candidate {
                 am.active = Some((flash, now));
-                ctrl_event = Some(9); // ALERT_FLASH_SHOW
+                ctrl_event = Some(9); // ALERT_FLASH_SHOW (silent visual overlay)
+            }
+        }
+
+        // Autonomous Pi-side Lufop Radar Alert evaluation (100% on the Pi, works even over CarPlay/Waze!)
+        if am.active.is_none() {
+            let need_reload = !am.radars_loaded
+                || am
+                    .radars_checked_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5));
+            if need_reload {
+                am.radars_checked_at = Some(now);
+                let bridge_sc = self.paths.bridge.join("speedcam.txt");
+                let persist_sc = self
+                    .paths
+                    .settings
+                    .parent()
+                    .map(|p| p.join("speedcam.txt"))
+                    .unwrap_or_else(|| PathBuf::from("/var/lib/carfluxoid/speedcam.txt"));
+                let override_path = if bridge_sc.exists() {
+                    Some(bridge_sc)
+                } else if persist_sc.exists() {
+                    Some(persist_sc)
+                } else {
+                    None
+                };
+                if let Some(src_path) = override_path {
+                    if let Ok(mtime) = fs::metadata(&src_path).and_then(|m| m.modified()) {
+                        if !am.radars_loaded || am.radars_mtime != Some(mtime) {
+                            if let Ok(txt) = fs::read_to_string(&src_path) {
+                                let parsed = parse_speedcam_txt(&txt);
+                                if !parsed.is_empty() {
+                                    am.radars = parsed;
+                                    am.radars_mtime = Some(mtime);
+                                    am.radars_loaded = true;
+                                    am.radar_last_dist.clear();
+                                }
+                            }
+                        }
+                    }
+                }
+                if !am.radars_loaded {
+                    am.radars = parse_speedcam_txt(BUNDLED_SPEEDCAM);
+                    am.radars_loaded = true;
+                }
+            }
+            if !am.radars.is_empty() {
+                let gps_path = self.paths.bridge.join("video.sock.gps.json");
+                let gps_meta = fs::metadata(&gps_path).ok();
+                let gps_fresh = gps_meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mt| mt.elapsed().ok())
+                    .is_some_and(|age| age <= Duration::from_secs(12));
+                if gps_fresh {
+                    let g_mtime = gps_meta.and_then(|m| m.modified().ok());
+                    if g_mtime != am.last_gps_mtime {
+                        am.last_gps_mtime = g_mtime;
+                        am.last_gps_raw = Self::read_trimmed(&gps_path).unwrap_or_default();
+                    }
+                    let gps_raw = am.last_gps_raw.as_str();
+                    if let (Some(lat), Some(lon)) = (json_num(gps_raw, "lat"), json_num(gps_raw, "lon")) {
+                        if lat != 0.0 || lon != 0.0 {
+                            let gps_spd = json_num(gps_raw, "speed_kmh").unwrap_or(0.0);
+                            let eff_spd = if connected && spd > 0.5 { spd } else { gps_spd };
+                            let bearing = json_num(gps_raw, "bearing").filter(|&b| b >= 0.0);
+                            let am_ref = &mut *am;
+                            let had_radar = am_ref.active_radar.is_some();
+                            let (ev, voice_prompt) = update_live_radar_hud(
+                                &am_ref.radars,
+                                &mut am_ref.active_radar,
+                                &mut am_ref.active_section,
+                                &mut am_ref.radar_last_dist,
+                                &mut am_ref.radar_last_alert,
+                                &mut am_ref.last_prox_tick_at,
+                                &mut am_ref.last_overspeed_voice_at,
+                                lat,
+                                lon,
+                                eff_spd,
+                                bearing,
+                                now,
+                            );
+                            if let Some(vp) = voice_prompt {
+                                let delay = if ev == Some(11) || ev == Some(12) { 380 } else { 0 };
+                                crate::radar_voice::speak_async(self.paths.bridge.clone(), vp, delay);
+                            }
+                            if matches!(ev, Some(11) | Some(12) | Some(14) | Some(15)) {
+                                if ev == Some(11) || ev == Some(12) {
+                                    am_ref.last_radar_flash_at = Some(now);
+                                }
+                                ctrl_event = ev;
+                            } else if ev == Some(13) && had_radar && am_ref.active_summary.is_none() {
+                                ctrl_event = Some(13);
+                            }
+
+                            // Track live average speed across an active Radar Tronçon (TYPE 4)
+                            let radar_busy = am_ref.active_radar.is_some();
+                            let (sec_ev, sec_voice) = update_active_section(
+                                &mut am_ref.active_section,
+                                &mut am_ref.radar_last_alert,
+                                lat,
+                                lon,
+                                eff_spd,
+                                bearing,
+                                radar_busy,
+                                now,
+                            );
+                            if let Some(vp) = sec_voice {
+                                let delay = if sec_ev == Some(13) { 260 } else { 0 };
+                                crate::radar_voice::speak_async(self.paths.bridge.clone(), vp, delay);
+                            }
+                            if ctrl_event.is_none() && sec_ev == Some(13) {
+                                ctrl_event = Some(13);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1822,6 +2053,82 @@ impl DashboardController {
             .as_ref()
             .map(|(f, _)| f.clone())
             .unwrap_or_default()
+    }
+
+    pub fn active_radar_alert(&self) -> RadarAlertHud {
+        let am = self.alerts.borrow();
+        if let Some(ref ar) = am.active_radar {
+            ar.hud.clone()
+        } else {
+            RadarAlertHud {
+                db_count: am.radars.len() as i32,
+                ..Default::default()
+            }
+        }
+    }
+
+    pub fn active_section_radar(&self) -> SectionRadarHud {
+        let am = self.alerts.borrow();
+        am.active_section
+            .as_ref()
+            .map(|s| s.hud.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn cycle_section_limit(&mut self) {
+        let mut am = self.alerts.borrow_mut();
+        if let Some(ref mut sec) = am.active_section {
+            sec.target_limit_kmh = next_section_limit_kmh(sec.target_limit_kmh);
+            sec.hud.limit_text = sec.target_limit_kmh.to_string();
+            let elapsed_s = sec.started_at.elapsed().as_secs_f64();
+            let avg_kmh = if elapsed_s >= 1.0 && sec.distance_m >= 5.0 {
+                (sec.distance_m / elapsed_s) * 3.6
+            } else {
+                sec.hud
+                    .avg_speed_text
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+            };
+            sec.hud.overspeed = avg_kmh > f64::from(sec.target_limit_kmh) + 2.0;
+        }
+    }
+
+    pub fn dismiss_section_radar(&mut self) {
+        self.alerts.borrow_mut().active_section = None;
+    }
+
+    pub fn trigger_demo_section_radar(&mut self, overspeed: bool) {
+        let now = Instant::now();
+        let (avg, inst, lim) = if overspeed {
+            (116, 118, 110)
+        } else {
+            (107, 104, 110)
+        };
+        let hud = SectionRadarHud {
+            active: true,
+            overspeed,
+            avg_speed_text: format!("{avg} km/h"),
+            limit_text: lim.to_string(),
+            inst_speed_text: format!("{inst} km/h"),
+            remaining_text: "SORTIE 2,1 km".into(),
+            progress: 0.42,
+        };
+        self.alerts.borrow_mut().active_section = Some(ActiveSectionState {
+            entry_cam_id: 1,
+            exit_cam_id: Some(2),
+            exit_lat: 0.0,
+            exit_lon: 0.0,
+            started_at: now,
+            last_tick_at: now,
+            last_lat: 0.0,
+            last_lon: 0.0,
+            distance_m: 1520.0,
+            target_limit_kmh: lim,
+            last_overspeed_voice_at: None,
+            hud,
+        });
     }
 
     pub fn active_trip_summary(&self) -> TripSummaryCard {
@@ -1859,8 +2166,11 @@ impl DashboardController {
     }
 
     pub fn dismiss_alert_flash(&mut self) {
-        let had = self.alerts.borrow_mut().active.take().is_some();
-        if had {
+        let mut am = self.alerts.borrow_mut();
+        let had_alert = am.active.take().is_some();
+        let had_radar = am.active_radar.take().is_some();
+        drop(am);
+        if had_alert || had_radar {
             self.shell_action(10);
         }
     }
@@ -2336,6 +2646,526 @@ pub fn atomic_write(path: &Path, data: &[u8], durable: bool) -> std::io::Result<
     Ok(())
 }
 
+/// Parses Lufop iGO / Mappy EURO+ `speedcam.txt` (`X,Y,TYPE,SPEED,DIRTYPE,DIRECTION`).
+fn parse_speedcam_txt(txt: &str) -> Vec<RadarCam> {
+    let mut out = Vec::with_capacity(8192);
+    for (idx, line) in txt.lines().take(30_000).enumerate() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') || l.starts_with('X') || l.starts_with('x') {
+            continue;
+        }
+        let mut cols = l.split(',');
+        let Some(lon) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else { continue };
+        let Some(lat) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else { continue };
+        if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) || (lat == 0.0 && lon == 0.0) {
+            continue;
+        }
+        let type_code = cols.next().and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(1);
+        let raw_spd = cols.next().and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0);
+        let dir_type = cols.next().and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0);
+        let raw_dir = cols.next().and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0);
+
+        let (kind_code, kind_label) = match type_code {
+            4 => ("section", "RADAR TRONÇON"),
+            69 | 3 | 11 => ("redlight", "RADAR FEU ROUGE"),
+            2 => ("redlight", "FEU ROUGE + VITESSE"),
+            5 | 12 => ("fixe", "ZONE MOBILE"),
+            6 => ("redlight", "PASSAGE À NIVEAU"),
+            7 | 15 => ("fixe", "RADAR TUNNEL"),
+            _ => ("fixe", "RADAR FIXE"),
+        };
+        let max_speed = if (20..=140).contains(&raw_spd) { Some(raw_spd) } else { None };
+        let (dir_type_u8, dir_label, azimut) = match dir_type {
+            1 => (1u8, "SENS UNIQUE", Some(raw_dir.rem_euclid(360))),
+            2 => (2u8, "DOUBLE SENS", Some(raw_dir.rem_euclid(360))),
+            _ => (0u8, "", None),
+        };
+        out.push(RadarCam {
+            id: (idx as i64) + 1,
+            lat,
+            lon,
+            max_speed,
+            dir_type: dir_type_u8,
+            azimut,
+            kind_code,
+            kind_label: kind_label.into(),
+            dir_label,
+        });
+    }
+    out
+}
+
+fn build_radar_hud(cam: &RadarCam, dist_m: f64, entry_radius_m: f64, speed_kmh: f64, db_count: usize) -> RadarAlertHud {
+    let overspeed = cam.max_speed.is_some_and(|lim| speed_kmh > f64::from(lim) + 3.0);
+    let limit_text = if let Some(lim) = cam.max_speed {
+        lim.to_string()
+    } else if cam.kind_code == "redlight" {
+        "FEU".into()
+    } else if cam.kind_code == "section" {
+        "TR.".into()
+    } else {
+        "!".into()
+    };
+    let kind_label = if cam.dir_label.is_empty() {
+        cam.kind_label.clone()
+    } else {
+        format!("{} · {}", cam.kind_label, cam.dir_label)
+    };
+    let rounded_m = if dist_m >= 100.0 {
+        (((dist_m / 10.0).round() as i32) * 10).max(10)
+    } else {
+        (dist_m.round() as i32).max(0)
+    };
+    let progress = (1.0 - (dist_m / entry_radius_m.max(100.0))).clamp(0.0, 1.0) as f32;
+    RadarAlertHud {
+        active: true,
+        overspeed,
+        kind: cam.kind_code.into(),
+        kind_label,
+        limit_text,
+        distance_text: format!("{rounded_m} m"),
+        speed_text: format!("{:.0} km/h", speed_kmh.max(0.0)),
+        progress,
+        db_count: db_count as i32,
+    }
+}
+
+fn radar_haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let r = 6_371_000.0;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let a = (dlat * 0.5).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon * 0.5).sin().powi(2);
+    2.0 * r * a.sqrt().min(1.0).asin()
+}
+
+fn radar_bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let p1 = lat1.to_radians();
+    let p2 = lat2.to_radians();
+    let dl = (lon2 - lon1).to_radians();
+    let y = dl.sin() * p2.cos();
+    let x = p1.cos() * p2.sin() - p1.sin() * p2.cos() * dl.cos();
+    (y.atan2(x).to_degrees() + 360.0) % 360.0
+}
+
+fn radar_angle_delta(a: f64, b: f64) -> f64 {
+    let mut d = (b - a + 540.0) % 360.0 - 180.0;
+    if d < -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+fn infer_section_limit_kmh(explicit_limit: Option<i32>, entry_speed_kmh: f64) -> i32 {
+    if let Some(lim) = explicit_limit.filter(|&v| (20..=140).contains(&v)) {
+        return lim;
+    }
+    if entry_speed_kmh < 60.0 {
+        50
+    } else if entry_speed_kmh < 76.0 {
+        70
+    } else if entry_speed_kmh < 86.0 {
+        80
+    } else if entry_speed_kmh < 100.0 {
+        90
+    } else if entry_speed_kmh < 120.0 {
+        110
+    } else {
+        130
+    }
+}
+
+fn next_section_limit_kmh(current: i32) -> i32 {
+    match current {
+        ..=55 => 70,
+        56..=75 => 80,
+        76..=85 => 90,
+        86..=95 => 110,
+        96..=115 => 130,
+        _ => 50,
+    }
+}
+
+fn format_section_dist(dist_m: f64) -> String {
+    if dist_m >= 1000.0 {
+        format!("{:.1} km", dist_m / 1000.0).replace('.', ",")
+    } else {
+        let m = (((dist_m / 10.0).round() as i32) * 10).max(0);
+        format!("{m} m")
+    }
+}
+
+fn find_section_exit_cam<'a>(
+    radars: &'a [RadarCam],
+    entry_cam: &RadarCam,
+    car_lat: f64,
+    car_lon: f64,
+    bearing_deg: Option<f64>,
+) -> Option<(&'a RadarCam, f64)> {
+    let mut best: Option<(&RadarCam, f64)> = None;
+    for cam in radars {
+        if cam.kind_code != "section" || cam.id == entry_cam.id {
+            continue;
+        }
+        if (cam.lat - car_lat).abs() > 0.16 || (cam.lon - car_lon).abs() > 0.24 {
+            continue;
+        }
+        let d = radar_haversine_m(car_lat, car_lon, cam.lat, cam.lon);
+        if !(300.0..=16_000.0).contains(&d) {
+            continue;
+        }
+        if let Some(b) = bearing_deg {
+            let to_exit = radar_bearing_deg(car_lat, car_lon, cam.lat, cam.lon);
+            if radar_angle_delta(b, to_exit).abs() > 65.0 {
+                continue;
+            }
+            if let Some(az) = cam.azimut {
+                let raw_diff = radar_angle_delta(b, f64::from(az)).abs();
+                if cam.dir_type == 1 && raw_diff > 65.0 {
+                    continue;
+                } else if cam.dir_type == 2 {
+                    let axis_diff = raw_diff.min((180.0 - raw_diff).abs());
+                    if axis_diff > 65.0 {
+                        continue;
+                    }
+                }
+            }
+        }
+        if best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((cam, d));
+        }
+    }
+    best
+}
+
+fn start_section_tracking(
+    radars: &[RadarCam],
+    entry_cam: &RadarCam,
+    lat: f64,
+    lon: f64,
+    speed_kmh: f64,
+    bearing_deg: Option<f64>,
+    now: Instant,
+) -> ActiveSectionState {
+    let target_limit_kmh = infer_section_limit_kmh(entry_cam.max_speed, speed_kmh);
+    let paired = find_section_exit_cam(radars, entry_cam, lat, lon, bearing_deg);
+    let (exit_cam_id, exit_lat, exit_lon, remaining_text) = if let Some((ec, d)) = paired {
+        (Some(ec.id), ec.lat, ec.lon, format!("SORTIE {}", format_section_dist(d)))
+    } else {
+        (None, 0.0, 0.0, "PARCOURU 0 m".into())
+    };
+    let spd_i = speed_kmh.max(0.0).round() as i32;
+    let hud = SectionRadarHud {
+        active: true,
+        overspeed: speed_kmh > f64::from(target_limit_kmh) + 2.0,
+        avg_speed_text: format!("{spd_i} km/h"),
+        limit_text: target_limit_kmh.to_string(),
+        inst_speed_text: format!("{spd_i} km/h"),
+        remaining_text,
+        progress: 0.02,
+    };
+    ActiveSectionState {
+        entry_cam_id: entry_cam.id,
+        exit_cam_id,
+        exit_lat,
+        exit_lon,
+        started_at: now,
+        last_tick_at: now,
+        last_lat: lat,
+        last_lon: lon,
+        distance_m: 0.0,
+        target_limit_kmh,
+        last_overspeed_voice_at: None,
+        hud,
+    }
+}
+
+/// Updates live average speed inside an active Radar Tronçon (TYPE 4) segment.
+/// Auto-completes when passing the paired exit gantry (or safety limit 18 km / 15 min)
+/// with soft descending chime `Some(13)` + `"Fin de radar tronçon."`.
+#[allow(clippy::too_many_arguments)]
+fn update_active_section(
+    active_section: &mut Option<ActiveSectionState>,
+    last_alert: &mut BTreeMap<i64, Instant>,
+    lat: f64,
+    lon: f64,
+    speed_kmh: f64,
+    bearing_deg: Option<f64>,
+    radar_hud_busy: bool,
+    now: Instant,
+) -> (Option<u8>, Option<crate::radar_voice::VoicePrompt>) {
+    let Some(mut sec) = active_section.take() else {
+        return (None, None);
+    };
+    let dt = now.saturating_duration_since(sec.last_tick_at).as_secs_f64().clamp(0.0, 5.0);
+    if dt > 0.0 {
+        let gps_step = radar_haversine_m(sec.last_lat, sec.last_lon, lat, lon);
+        let spd_step = (speed_kmh.max(0.0) / 3.6) * dt;
+        let max_sane_gps = (speed_kmh.max(40.0) / 3.6) * dt * 2.5 + 20.0;
+        let step_m = if gps_step > 0.5 && gps_step <= max_sane_gps.min(260.0) {
+            gps_step
+        } else {
+            spd_step
+        };
+        sec.distance_m += step_m;
+        sec.last_lat = lat;
+        sec.last_lon = lon;
+        sec.last_tick_at = now;
+    }
+
+    let elapsed_s = now.saturating_duration_since(sec.started_at).as_secs_f64();
+    let mut finished = sec.distance_m >= 18_000.0 || elapsed_s >= 900.0;
+
+    if let Some(exit_id) = sec.exit_cam_id {
+        let rem_m = radar_haversine_m(lat, lon, sec.exit_lat, sec.exit_lon);
+        let passed_exit = rem_m <= 35.0
+            || (sec.distance_m >= 250.0
+                && rem_m <= 180.0
+                && bearing_deg.is_some_and(|b| {
+                    let to_exit = radar_bearing_deg(lat, lon, sec.exit_lat, sec.exit_lon);
+                    radar_angle_delta(b, to_exit).abs() > 100.0
+                }));
+        if passed_exit {
+            last_alert.insert(exit_id, now);
+            finished = true;
+        } else {
+            sec.hud.remaining_text = format!("SORTIE {}", format_section_dist(rem_m));
+            sec.hud.progress = (sec.distance_m / (sec.distance_m + rem_m).max(100.0)).clamp(0.02, 0.99) as f32;
+        }
+    } else {
+        sec.hud.remaining_text = format!("PARCOURU {}", format_section_dist(sec.distance_m));
+        sec.hud.progress = (sec.distance_m / 4000.0).clamp(0.04, 0.96) as f32;
+    }
+
+    if finished {
+        return (Some(13), Some(crate::radar_voice::VoicePrompt::SectionEnd));
+    }
+
+    let avg_kmh = if elapsed_s >= 1.0 && sec.distance_m >= 5.0 {
+        (sec.distance_m / elapsed_s) * 3.6
+    } else {
+        speed_kmh.max(0.0)
+    };
+    let overspeed = avg_kmh > f64::from(sec.target_limit_kmh) + 2.0;
+    sec.hud.active = true;
+    sec.hud.overspeed = overspeed;
+    sec.hud.avg_speed_text = format!("{:.0} km/h", avg_kmh.max(0.0));
+    sec.hud.limit_text = sec.target_limit_kmh.to_string();
+    sec.hud.inst_speed_text = format!("{:.0} km/h", speed_kmh.max(0.0));
+
+    let mut voice = None;
+    if overspeed && elapsed_s >= 4.0 && !radar_hud_busy {
+        let due = sec
+            .last_overspeed_voice_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(12));
+        if due {
+            sec.last_overspeed_voice_at = Some(now);
+            voice = Some(crate::radar_voice::VoicePrompt::OverspeedOnly);
+        }
+    }
+
+    *active_section = Some(sec);
+    (None, voice)
+}
+
+/// Evaluates approaching radars at 4–10 Hz and drives HUD + tones + French voice prompts:
+/// - Entry (500 m town / 650 m national / 850 m motorway): returns `(Some(11|12), Some(RadarEntry voice))`
+/// - Final 200 m -> 0 m: gentle repeating proximity tick (`Some(14)` normal every 1.2 s, `Some(15)` overspeed every 0.85 s)
+/// - Overspeed mid-approach: speaks `"Excès de vitesse, ralentissez"` (max once every 8 s)
+/// - Radar passed (`0 m` crossed): holds `"• • •"` 2 s, starts Section Average Speed calculator if `TYPE 4`,
+///   then emits soft descending confirmation chime (`Some(13)`) + auto-hide to CarPlay.
+#[allow(clippy::too_many_arguments)]
+fn update_live_radar_hud(
+    radars: &[RadarCam],
+    active_radar: &mut Option<ActiveRadarState>,
+    active_section: &mut Option<ActiveSectionState>,
+    last_dist: &mut BTreeMap<i64, f64>,
+    last_alert: &mut BTreeMap<i64, Instant>,
+    last_prox_tick_at: &mut Option<Instant>,
+    last_overspeed_voice_at: &mut Option<Instant>,
+    lat: f64,
+    lon: f64,
+    speed_kmh: f64,
+    bearing_deg: Option<f64>,
+    now: Instant,
+) -> (Option<u8>, Option<crate::radar_voice::VoicePrompt>) {
+    if radars.is_empty() {
+        return (None, None);
+    }
+
+    // 1. If a radar HUD is already active, track approach, hold "• • •" for 2 s right as you pass it,
+    //    then emit the soft descending end chime (13) and return cleanly to CarPlay!
+    if let Some(mut ar) = active_radar.take() {
+        if let Some(until) = ar.passing_until {
+            if now >= until {
+                *last_prox_tick_at = None;
+                *last_overspeed_voice_at = None;
+                return (Some(13), None);
+            }
+            ar.hud.distance_text = "• • •".into();
+            ar.hud.progress = 1.0;
+            ar.hud.speed_text = format!("{:.0} km/h", speed_kmh.max(0.0));
+            ar.last_seen = now;
+            *active_radar = Some(ar);
+            return (None, None);
+        }
+
+        if let Some(cam) = radars.iter().find(|c| c.id == ar.cam_id) {
+            let d = radar_haversine_m(lat, lon, cam.lat, cam.lon);
+            let _ = last_dist.insert(cam.id, d);
+            let new_min = ar.min_dist_m.min(d);
+            let reached = d <= 15.0;
+            let behind = bearing_deg.is_some_and(|b| {
+                let to_cam = radar_bearing_deg(lat, lon, cam.lat, cam.lon);
+                radar_angle_delta(b, to_cam).abs() > 88.0
+            });
+            let receding = d > new_min + 5.0;
+            if reached || behind || receding || d > ar.entry_radius_m + 80.0 {
+                // Start live average-speed calculator immediately when passing a TYPE 4 section entry gantry!
+                if cam.kind_code == "section"
+                    && active_section
+                        .as_ref()
+                        .is_none_or(|s| s.exit_cam_id != Some(cam.id))
+                {
+                    *active_section = Some(start_section_tracking(
+                        radars,
+                        cam,
+                        lat,
+                        lon,
+                        speed_kmh,
+                        bearing_deg,
+                        now,
+                    ));
+                }
+                // Switch into 2-second "passing the radar now" state showing "• • •"
+                let mut hud = build_radar_hud(cam, 0.0, ar.entry_radius_m, speed_kmh, radars.len());
+                hud.distance_text = "• • •".into();
+                hud.progress = 1.0;
+                ar.hud = hud;
+                ar.min_dist_m = new_min;
+                ar.passing_until = Some(now + Duration::from_secs(2));
+                ar.last_seen = now;
+                *active_radar = Some(ar);
+                return (None, None);
+            }
+            let hud = build_radar_hud(cam, d, ar.entry_radius_m, speed_kmh, radars.len());
+            let mut voice: Option<crate::radar_voice::VoicePrompt> = None;
+            if hud.overspeed {
+                let voice_due = last_overspeed_voice_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(8));
+                if voice_due {
+                    *last_overspeed_voice_at = Some(now);
+                    voice = Some(crate::radar_voice::VoicePrompt::OverspeedOnly);
+                }
+            }
+            // Final 200 m -> 0 m: gentle repeating proximity tick (never annoying!)
+            let mut tick_ev = None;
+            if d <= 200.0 {
+                let cadence = if hud.overspeed {
+                    Duration::from_millis(850)
+                } else {
+                    Duration::from_millis(1200)
+                };
+                let tick_due = last_prox_tick_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= cadence);
+                if tick_due {
+                    *last_prox_tick_at = Some(now);
+                    tick_ev = Some(if hud.overspeed { 15 } else { 14 });
+                }
+            }
+            ar.hud = hud;
+            ar.min_dist_m = new_min;
+            ar.last_seen = now;
+            *active_radar = Some(ar);
+            return (tick_ev, voice);
+        }
+    }
+
+    if speed_kmh < 15.0 {
+        return (None, None);
+    }
+    let alert_radius_m = if speed_kmh >= 105.0 {
+        850.0
+    } else if speed_kmh >= 80.0 {
+        650.0
+    } else {
+        500.0
+    };
+
+    // Skip the exit gantry of an already-tracked section so the live average-speed banner finishes cleanly!
+    let active_exit_id = active_section.as_ref().and_then(|s| s.exit_cam_id);
+
+    // Pick the CLOSEST matching radar ahead (respecting DIRTYPE=1 strict driving direction vs DIRTYPE=2 bidirectional!)
+    let mut best: Option<(&RadarCam, f64)> = None;
+    for cam in radars {
+        if active_exit_id == Some(cam.id) {
+            continue;
+        }
+        if (cam.lat - lat).abs() > 0.014 || (cam.lon - lon).abs() > 0.020 {
+            continue;
+        }
+        let d = radar_haversine_m(lat, lon, cam.lat, cam.lon);
+        let prev = last_dist.insert(cam.id, d);
+        if d > alert_radius_m || d <= 18.0 {
+            continue;
+        }
+        if let Some(b) = bearing_deg {
+            let to_cam = radar_bearing_deg(lat, lon, cam.lat, cam.lon);
+            if radar_angle_delta(b, to_cam).abs() > 55.0 {
+                continue;
+            }
+            if let Some(az) = cam.azimut {
+                let raw_diff = radar_angle_delta(b, f64::from(az)).abs();
+                if cam.dir_type == 1 {
+                    if raw_diff > 55.0 {
+                        continue;
+                    }
+                } else if cam.dir_type == 2 {
+                    let axis_diff = raw_diff.min((180.0 - raw_diff).abs());
+                    if axis_diff > 55.0 {
+                        continue;
+                    }
+                }
+            }
+        }
+        let approaching = prev.map_or(true, |p| d < p - 1.5);
+        let cooled = last_alert
+            .get(&cam.id)
+            .is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_secs(180));
+        if approaching && cooled && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((cam, d));
+        }
+    }
+
+    if let Some((cam, d)) = best {
+        last_alert.insert(cam.id, now);
+        let hud = build_radar_hud(cam, d, alert_radius_m, speed_kmh, radars.len());
+        *last_prox_tick_at = None;
+        let ev = if hud.overspeed {
+            *last_overspeed_voice_at = Some(now);
+            12
+        } else {
+            *last_overspeed_voice_at = None;
+            11
+        };
+        let voice = crate::radar_voice::VoicePrompt::RadarEntry {
+            kind_code: cam.kind_code,
+            max_speed: cam.max_speed,
+            overspeed: hud.overspeed,
+        };
+        *active_radar = Some(ActiveRadarState {
+            cam_id: cam.id,
+            hud,
+            entry_radius_m: alert_radius_m,
+            min_dist_m: d,
+            passing_until: None,
+            last_seen: now,
+        });
+        return (Some(ev), Some(voice));
+    }
+    (None, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2416,5 +3246,202 @@ mod tests {
         assert!(!ctrl.active_trip_summary().active);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bundled_lufop_speedcam_parses_all_fr_be_cameras() {
+        let cams = parse_speedcam_txt(BUNDLED_SPEEDCAM);
+        assert!(cams.len() > 7500, "expected >7500 FR+BE radars, got {}", cams.len());
+        assert!(cams.iter().any(|c| c.kind_code == "fixe" && c.max_speed == Some(90)));
+        assert!(cams.iter().any(|c| c.kind_code == "redlight"));
+        assert!(cams.iter().any(|c| c.kind_code == "section"));
+    }
+
+    #[test]
+    fn fake_gps_live_radar_hud_counts_down_and_auto_hides_after_passing() {
+        // Real speedcam.txt EURO+ lines:
+        // Cam 1: Fixed 90 km/h radar facing North (DIRTYPE=2 double sens, azimut=0)
+        // Cam 2: Perpendicular cross-road Red Light camera (DIRTYPE=1, azimut=90) -> must be ignored!
+        let txt = "X,Y,TYPE,SPEED,DIRTYPE,DIRECTION\n\
+                   4.892000,45.764000,1,90,2,0\n\
+                   4.892000,45.764000,69,0,1,90\n";
+        let cams = parse_speedcam_txt(txt);
+        assert_eq!(cams.len(), 2);
+
+        let mut active_radar = None;
+        let mut active_section: Option<ActiveSectionState> = None;
+        let mut last_dist = BTreeMap::new();
+        let mut last_alert = BTreeMap::new();
+        let mut last_tick = None;
+        let mut last_voice = None;
+        let now = Instant::now();
+
+        let speed_kmh = 104.0; // Overspeed (> 90 + 3)
+        let speed_mps = speed_kmh / 3.6;
+        let deg_per_m = 1.0 / 111_195.0;
+        let mut entry_ev_count = 0;
+        let mut tick_200m_count = 0;
+        let mut voice_count = 0;
+        let mut hide_count = 0;
+        let mut saw_countdown = Vec::new();
+
+        for sec in 0u32..=55 {
+            let dist_signed = 1100.0 - f64::from(sec) * speed_mps;
+            let car_lat = 45.764000 - dist_signed * deg_per_m;
+            let (ev, voice) = update_live_radar_hud(
+                &cams,
+                &mut active_radar,
+                &mut active_section,
+                &mut last_dist,
+                &mut last_alert,
+                &mut last_tick,
+                &mut last_voice,
+                car_lat,
+                4.892000,
+                speed_kmh,
+                Some(0.0),
+                now + Duration::from_secs(u64::from(sec)),
+            );
+            if ev == Some(12) {
+                entry_ev_count += 1;
+            } else if ev == Some(15) {
+                assert!(dist_signed <= 205.0, "proximity tick must only fire inside 200 m, got {dist_signed:.1} m");
+                tick_200m_count += 1;
+            } else if ev == Some(13) {
+                hide_count += 1;
+            }
+            if voice.is_some() {
+                voice_count += 1;
+            }
+            if let Some(ref ar) = active_radar {
+                assert!(ar.hud.overspeed);
+                assert_eq!(ar.hud.limit_text, "90");
+                saw_countdown.push(ar.hud.distance_text.clone());
+            }
+        }
+
+        assert_eq!(entry_ev_count, 1, "entry chime should fire once");
+        assert!(tick_200m_count >= 5, "200m->0m repeating tick should fire multiple times, got {tick_200m_count}");
+        assert!(voice_count >= 2, "expected entry voice + overspeed reminder voice, got {voice_count}");
+        assert_eq!(hide_count, 1, "radar HUD should emit soft end-chime and auto-hide 2 s after passing");
+        assert!(saw_countdown.iter().any(|s| s == "• • •"), "must display '• • •' for 2 s while passing radar: {saw_countdown:?}");
+        // Verify numeric distances strictly NEVER count back up!
+        let parsed_m: Vec<i32> = saw_countdown
+            .iter()
+            .filter_map(|s| s.strip_suffix(" m").and_then(|n| n.parse::<i32>().ok()))
+            .collect();
+        for w in parsed_m.windows(2) {
+            assert!(w[1] <= w[0], "distance must never count back up after passing: {parsed_m:?}");
+        }
+        assert!(active_radar.is_none());
+    }
+
+    #[test]
+    fn opposite_carriageway_single_direction_radars_only_trigger_matching_direction() {
+        // Two opposite-direction DIRTYPE=1 radars on a dual carriageway (North 0° @ 110 km/h vs South 180° @ 90 km/h)
+        let txt = "X,Y,TYPE,SPEED,DIRTYPE,DIRECTION\n\
+                   4.892000,45.764000,1,90,1,180\n\
+                   4.892200,45.764200,1,110,1,0\n";
+        let cams = parse_speedcam_txt(txt);
+        let mut active = None;
+        let mut active_section = None;
+        let mut last_dist = BTreeMap::new();
+        let mut last_alert = BTreeMap::new();
+        let mut last_tick = None;
+        let mut last_voice = None;
+        let now = Instant::now();
+
+        // Driving NORTH (0°) approaching both poles -> must IGNORE Southbound 90 km/h and lock ONLY onto Northbound 110 km/h!
+        let (ev0, _) = update_live_radar_hud(&cams, &mut active, &mut active_section, &mut last_dist, &mut last_alert, &mut last_tick, &mut last_voice, 45.7560, 4.8921, 95.0, Some(0.0), now);
+        assert_eq!(ev0, None);
+        let (ev, _) = update_live_radar_hud(&cams, &mut active, &mut active_section, &mut last_dist, &mut last_alert, &mut last_tick, &mut last_voice, 45.7595, 4.8921, 95.0, Some(0.0), now + Duration::from_secs(1));
+        assert_eq!(ev, Some(11));
+        let ar = active.expect("must lock on northbound radar");
+        assert_eq!(ar.hud.limit_text, "110", "must ignore opposite-direction 90 km/h radar!");
+    }
+
+    #[test]
+    fn section_radar_calculates_live_average_speed_and_finishes_at_exit_gantry() {
+        // Real EURO+ TYPE 4 pair (SPEED=0 like in speedcam.txt): entry @ 45.7640, exit 2.0 km north @ 45.7820
+        let deg_per_m = 1.0 / 111_195.0;
+        let entry_lat = 45.764000;
+        let exit_lat = entry_lat + 2000.0 * deg_per_m;
+        let txt = format!(
+            "X,Y,TYPE,SPEED,DIRTYPE,DIRECTION\n\
+             4.892000,{entry_lat:.6},4,0,1,0\n\
+             4.892000,{exit_lat:.6},4,0,1,0\n"
+        );
+        let cams = parse_speedcam_txt(&txt);
+        assert_eq!(cams.len(), 2);
+
+        let mut active_radar = None;
+        let mut active_section: Option<ActiveSectionState> = None;
+        let mut last_dist = BTreeMap::new();
+        let mut last_alert = BTreeMap::new();
+        let mut last_tick = None;
+        let mut last_voice = None;
+        let now = Instant::now();
+
+        let mut car_lat = entry_lat - 1000.0 * deg_per_m;
+        let mut saw_section_green = false;
+        let mut saw_section_overspeed = false;
+        let mut saw_overspeed_voice = false;
+        let mut saw_section_end = false;
+
+        for sec in 0u32..140 {
+            let t = now + Duration::from_secs(u64::from(sec));
+            // Enter at 104 km/h (auto-snaps to 110 km/h), then speed up to 124 km/h mid-section!
+            let speed_kmh = if active_section.as_ref().is_some_and(|s| s.distance_m > 700.0) {
+                124.0
+            } else {
+                104.0
+            };
+            car_lat += (speed_kmh / 3.6) * deg_per_m;
+            let _ = update_live_radar_hud(
+                &cams,
+                &mut active_radar,
+                &mut active_section,
+                &mut last_dist,
+                &mut last_alert,
+                &mut last_tick,
+                &mut last_voice,
+                car_lat,
+                4.892000,
+                speed_kmh,
+                Some(0.0),
+                t,
+            );
+            let (sev, svp) = update_active_section(
+                &mut active_section,
+                &mut last_alert,
+                car_lat,
+                4.892000,
+                speed_kmh,
+                Some(0.0),
+                active_radar.is_some(),
+                t,
+            );
+            if let Some(ref s) = active_section {
+                assert_eq!(s.target_limit_kmh, 110);
+                if s.distance_m > 200.0 && !s.hud.overspeed {
+                    saw_section_green = true;
+                }
+                if s.hud.overspeed {
+                    saw_section_overspeed = true;
+                }
+            }
+            if svp == Some(crate::radar_voice::VoicePrompt::OverspeedOnly) {
+                saw_overspeed_voice = true;
+            }
+            if sev == Some(13) && svp == Some(crate::radar_voice::VoicePrompt::SectionEnd) {
+                saw_section_end = true;
+                break;
+            }
+        }
+        assert!(saw_section_green, "section average speed should start green under 110 km/h");
+        assert!(saw_section_overspeed, "section average speed should turn red after speeding up to 124 km/h");
+        assert!(saw_overspeed_voice, "section overspeed should trigger French voice warning");
+        assert!(saw_section_end, "section should auto-finish cleanly at paired exit gantry");
+        assert!(active_section.is_none());
     }
 }

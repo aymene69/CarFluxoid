@@ -266,6 +266,53 @@ fn extract_unix_body(body:&[u8])->Option<u64>{
  let v:serde_json::Value=serde_json::from_str(text).ok()?;
  v.get("unix")?.as_u64()
 }
+const BUNDLED_SPEEDCAM:&str=include_str!("../../../assets/radars/speedcam.txt");
+fn fnv1a_hex(bytes:&[u8])->String{
+ let mut h:u64=0xcbf29ce484222325;
+ for &b in bytes{h^=u64::from(b);h=h.wrapping_mul(0x100000001b3);}
+ format!("{h:016x}")
+}
+fn count_speedcam_lines(text:&str)->usize{
+ text.lines().filter(|l|{
+  let t=l.trim();
+  if t.is_empty()||t.starts_with('#')||t.starts_with('X')||t.starts_with('x'){return false;}
+  let mut it=t.split(',');
+  let Some(x)=it.next().and_then(|s|s.trim().parse::<f64>().ok()) else {return false;};
+  let Some(y)=it.next().and_then(|s|s.trim().parse::<f64>().ok()) else {return false;};
+  (-180.0..=180.0).contains(&x)&&(-90.0..=90.0).contains(&y)&&(x!=0.0||y!=0.0)
+ }).count()
+}
+fn active_speedcam_text()->(String,u64,&'static str){
+ let persist_path=diag_dir().join("speedcam.txt");
+ let bridge_path=bridge_dir().join("speedcam.txt");
+ for (p,src) in [(persist_path,"updated"),(bridge_path,"updated")]{
+  if let Ok(txt)=std::fs::read_to_string(&p){
+   if count_speedcam_lines(&txt)>0{
+    let ts=std::fs::metadata(&p).and_then(|m|m.modified()).ok().and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|d|d.as_secs()).unwrap_or(0);
+    return (txt,ts,src);
+   }
+  }
+ }
+ (BUNDLED_SPEEDCAM.to_string(),0,"bundled")
+}
+fn handle_radars_sync(body:&[u8])->Result<(usize,String),String>{
+ let text=std::str::from_utf8(body).map_err(|_|"Encodage UTF-8 invalide".to_string())?;
+ let count=count_speedcam_lines(text);
+ if count==0{return Err("Fichier speedcam.txt vide ou invalide (attendu: X,Y,TYPE,SPEED,DIRTYPE,DIRECTION)".into());}
+ let write_atomic=|base:PathBuf|->std::io::Result<()>{
+  std::fs::create_dir_all(&base)?;
+  let tmp=base.join("speedcam.txt.tmp");
+  let dst=base.join("speedcam.txt");
+  std::fs::write(&tmp,body)?;
+  std::fs::rename(tmp,dst)?;
+  Ok(())
+ };
+ let _=write_atomic(diag_dir());
+ let _=write_atomic(bridge_dir());
+ let hash=fnv1a_hex(body);
+ eprintln!("RADARS_SYNCED count={count} bytes={} hash={hash}",body.len());
+ Ok((count,hash))
+}
 fn handle(mut s:TcpStream)->std::io::Result<()>{
  s.set_read_timeout(Some(Duration::from_secs(15)))?;s.set_write_timeout(Some(Duration::from_secs(15)))?;
  let mut data=Vec::new();let mut block=[0;4096];let end;
@@ -278,8 +325,9 @@ fn handle(mut s:TcpStream)->std::io::Result<()>{
  }
  let size=header.lines().filter_map(|l|l.split_once(':')).find(|(k,_)|k.eq_ignore_ascii_case("content-length")).and_then(|(_,v)|v.trim().parse::<usize>().ok()).unwrap_or(0);
  let is_ota=method=="POST"&&path=="/ota";
- let max_size=if is_ota {MAX_OTA_BYTES} else {128*1024};
- if size>max_size{reply(&mut s,"413 Payload Too Large","text/plain",if is_ota {b"Archive OTA: 24 Mio maximum"} else {b"PNG: 128 Kio maximum"});return Ok(());}
+ let is_radar_sync=method=="POST"&&path=="/api/radars/sync";
+ let max_size=if is_ota {MAX_OTA_BYTES} else if is_radar_sync {2*1024*1024} else {128*1024};
+ if size>max_size{reply(&mut s,"413 Payload Too Large","text/plain",if is_ota {b"Archive OTA: 24 Mio maximum"} else if is_radar_sync {b"Base radars: 2 Mio maximum"} else {b"PNG: 128 Kio maximum"});return Ok(());}
  if is_ota{let _=s.set_read_timeout(Some(Duration::from_secs(120)));}
  while data.len()-end<size{let n=s.read(&mut block)?;if n==0{return Ok(());}data.extend_from_slice(&block[..n]);}
  let body=&data[end..end+size];
@@ -360,6 +408,18 @@ fn handle(mut s:TcpStream)->std::io::Result<()>{
     reply(&mut s,"200 OK","application/json; charset=utf-8",br#"{"ok":true}"#);
    }else{
     reply(&mut s,"400 Bad Request","text/plain; charset=utf-8",b"JSON alerte invalide");
+   }
+  },
+  ("GET","/api/radars/status")=>{
+   let (txt,updated,source)=active_speedcam_text();
+   let count=count_speedcam_lines(&txt);
+   let hash=fnv1a_hex(txt.as_bytes());
+   reply(&mut s,"200 OK","application/json; charset=utf-8",format!(r#"{{"count":{count},"bytes":{},"hash":"{hash}","source":"{source}","updated_at":{updated}}}"#,txt.len()).as_bytes());
+  },
+  ("POST","/api/radars/sync")=>{
+   match handle_radars_sync(body){
+    Ok((count,hash))=>reply(&mut s,"200 OK","application/json; charset=utf-8",format!(r#"{{"ok":true,"count":{count},"hash":"{hash}"}}"#).as_bytes()),
+    Err(err)=>reply(&mut s,"400 Bad Request","text/plain; charset=utf-8",err.as_bytes()),
    }
   },
   ("POST","/api/time")=>{

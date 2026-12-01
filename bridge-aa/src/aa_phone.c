@@ -681,38 +681,85 @@ static void alert_on_config(const unsigned char *body,size_t len){
  fprintf(stderr,"ALERT_AUDIO_READY ch=%d %u/%u window=%d\n",alert_channel,alert_rate,alert_channels,alert_max_unacked);
  session_trace("ALERT_AUDIO_READY ch=%d rate=%u chs=%u window=%d",alert_channel,alert_rate,alert_channels,alert_max_unacked);
 }
-/* Synthesize a clean soft sine chime (kind: 1=OBD ON high tick, 2=Media low tick, 3=Alert double chime). */
+/* Synthesize clean sine alerts on AA System/Alert audio sink (never pauses media):
+ * kind 1 = OBD ON tick, 2 = Media tick, 3 = Generic alert double chime,
+ * kind 4 = Radar entry double chime (880->1175 Hz),
+ * kind 5 = Radar OVERSPEED urgent triple beep (1480/1760/1760 Hz),
+ * kind 6 = Radar passed soft descending confirmation (1046->784 Hz),
+ * kind 7 = 200m->0m gentle repeating proximity tick (988 Hz, 55 ms, soft),
+ * kind 8 = 200m->0m overspeed repeating tick (1318 Hz, 70 ms, clear). */
 static void alert_play_chime(int kind,uint64_t now,uint64_t start){
  if(alert_channel<=0||!alert_ready)return;
  static const int16_t sin16[16]={0,3827,7071,9239,10000,9239,7071,3827,0,-3827,-7071,-9239,-10000,-9239,-7071,-3827};
- unsigned ms=(kind==3)?140:55;
+ unsigned ms=(kind==5)?390:(kind==4)?320:(kind==6)?160:(kind==3)?140:(kind==8)?70:55;
  unsigned total=(alert_rate*ms)/1000;
- if(total>3200)total=3200;
- unsigned char pkt[8+3200*4];
- uint64_t ts=now-start;
- for(int k=7;k>=0;k--){pkt[k]=(unsigned char)ts;ts>>=8;}
- int16_t *pcm=(int16_t*)(pkt+8);
- unsigned f1=(kind==1)?1046:(kind==2)?784:880;
- unsigned f2=(kind==3)?1175:f1;
- uint32_t phase=0;
- for(unsigned s=0;s<total;s++){
-  unsigned freq=(kind==3&&s>=total/2)?f2:f1;
-  uint32_t step=(uint32_t)(((uint64_t)freq<<16)/alert_rate);
-  phase+=step;
-  int32_t sample=sin16[(phase>>12)&15];
-  /* Smooth 10 ms fade-in / fade-out envelope so there is zero click */
-  unsigned fade=alert_rate/100;
-  if(fade<16)fade=16;
-  int32_t env=100;
-  if(s<fade)env=(int32_t)(s*100/fade);
-  else if(s+fade>total)env=(int32_t)((total-s)*100/fade);
-  int16_t v=(int16_t)((sample*env*55)/(100*100));
-  if(alert_channels==2){pcm[s*2]=v;pcm[s*2+1]=v;}else pcm[s]=v;
- }
+ unsigned max_total=(alert_rate*450)/1000;
+ if(total>max_total)total=max_total;
  unsigned char begin[8]={8};size_t bn=1;unsigned id=++alert_session;
  do{begin[bn++]=(unsigned char)((id&127)|(id>=128?128:0));id>>=7;}while(id);begin[bn++]=16;begin[bn++]=0;
  send_msg(alert_channel,11,0x8001,begin,bn);
- send_msg(alert_channel,11,0,pkt,8+(size_t)total*alert_channels*2);
+ unsigned chunk_cap=2048;
+ unsigned char pkt[8+2048*4];
+ uint32_t phase=0;
+ unsigned sent=0;
+ uint64_t base_ts=now-start;
+ while(sent<total){
+  unsigned n=total-sent;if(n>chunk_cap)n=chunk_cap;
+  uint64_t ts=base_ts+((uint64_t)sent*1000000ULL)/alert_rate;
+  for(int k=7;k>=0;k--){pkt[k]=(unsigned char)ts;ts>>=8;}
+  int16_t *pcm=(int16_t*)(pkt+8);
+  for(unsigned i=0;i<n;i++){
+   unsigned s=sent+i;
+   unsigned t_ms=(unsigned)(((uint64_t)s*1000ULL)/alert_rate);
+   unsigned freq=0;
+   unsigned seg_pos=0,seg_len=ms;
+   int gain=60;
+   if(kind==4){
+    /* Ascending double chime on radar entry: 880 Hz (0..115 ms), pause, 1175 Hz (170..320 ms) */
+    gain=82;
+    if(t_ms<115){freq=880;seg_pos=t_ms;seg_len=115;}
+    else if(t_ms>=170){freq=1175;seg_pos=t_ms-170;seg_len=150;}
+   }else if(kind==5){
+    /* Urgent overspeed triple beep: 1480 Hz, 1760 Hz, 1760 Hz */
+    gain=90;
+    if(t_ms<90){freq=1480;seg_pos=t_ms;seg_len=90;}
+    else if(t_ms>=145&&t_ms<235){freq=1760;seg_pos=t_ms-145;seg_len=90;}
+    else if(t_ms>=290){freq=1760;seg_pos=t_ms-290;seg_len=100;}
+   }else if(kind==6){
+    /* Soft descending confirmation when radar passed: 1046 Hz -> 784 Hz */
+    gain=50;
+    if(t_ms<75){freq=1046;seg_pos=t_ms;seg_len=75;}
+    else{freq=784;seg_pos=t_ms-75;seg_len=85;}
+   }else if(kind==7){
+    /* 200m->0m gentle non-annoying repeating tick */
+    gain=44;
+    freq=988;seg_pos=t_ms;seg_len=ms;
+   }else if(kind==8){
+    /* 200m->0m overspeed repeating tick (brighter) */
+    gain=68;
+    freq=1318;seg_pos=t_ms;seg_len=ms;
+   }else{
+    gain=58;
+    freq=(kind==1)?1046:(kind==2)?784:(s>=total/2?1175:880);
+    seg_pos=t_ms;seg_len=ms;
+   }
+   int16_t v=0;
+   if(freq>0){
+    uint32_t step=(uint32_t)(((uint64_t)freq<<16)/alert_rate);
+    phase+=step;
+    int32_t sample=sin16[(phase>>12)&15];
+    unsigned fade=10;if(fade>seg_len/3)fade=seg_len/3;if(fade<1)fade=1;
+    int32_t env=100;
+    if(seg_pos<fade)env=(int32_t)(seg_pos*100/fade);
+    else if(seg_pos+fade>seg_len)env=(int32_t)((seg_len-seg_pos)*100/fade);
+    if(env<0)env=0;
+    v=(int16_t)((sample*env*gain)/(100*100));
+   }
+   if(alert_channels==2){pcm[i*2]=v;pcm[i*2+1]=v;}else pcm[i]=v;
+  }
+  send_msg(alert_channel,11,0,pkt,8+(size_t)n*alert_channels*2);
+  sent+=n;
+ }
  send_msg(alert_channel,11,0x8002,"",0);
  session_trace("ALERT_AUDIO_CHIME kind=%d ch=%d ms=%u",kind,alert_channel,ms);
 }
@@ -2001,16 +2048,25 @@ int main(int argc,char **argv){
     unsigned char event=ctrl[0];
     if(event==2||event==3){mic_wanted=event==2;session_trace("AA_MIC_CTRL wanted=%d ready=%d ch=%d open=%d",mic_wanted,mic_ready,mic_channel,mic_open);microphone_request();}
     else if(event==4){if(live_peer>=0)close(live_peer);live_peer=-1;live_used=0;live_disconnected=1;alert_flash_return=0;}
-    else if(dashboard_enabled&&event==9&&screen==PROJECTION_CARPLAY){
-     alert_flash_return=1;screen=PROJECTION_MENU;dashboard_visible=DASHBOARD_NONE;menu_picture.changed=1;
-     codec_config_pending=1;
-     alert_play_chime(3,now_us(),start);
-     session_trace("ALERT_FLASH_SHOW");
-    }else if(event==10&&alert_flash_return&&screen==PROJECTION_MENU){
-     alert_flash_return=0;screen=PROJECTION_WAITING;dashboard_visible=0;next_waiting=0;
-     need_idr=1;codec_config_pending=1;
-     if(live_peer>=0)request_keyframe();
-     session_trace("ALERT_FLASH_HIDE");
+    else if(event==9||event==11||event==12){
+     int chime=(event==12)?5:(event==11)?4:0;
+     if(dashboard_enabled&&screen==PROJECTION_CARPLAY){
+      alert_flash_return=1;screen=PROJECTION_MENU;dashboard_visible=DASHBOARD_NONE;menu_picture.changed=1;
+      codec_config_pending=1;
+     }
+     if(chime>0)alert_play_chime(chime,now_us(),start);
+     session_trace("ALERT_FLASH_SHOW ev=%u chime=%d",event,chime);
+    }else if(event==14||event==15){
+     /* Gentle repeating proximity tick (200m -> 0m): sound only, HUD already visible */
+     alert_play_chime(event==15?8:7,now_us(),start);
+    }else if(event==10||event==13){
+     if(event==13)alert_play_chime(6,now_us(),start);
+     if(alert_flash_return&&screen==PROJECTION_MENU){
+      alert_flash_return=0;screen=PROJECTION_WAITING;dashboard_visible=0;next_waiting=0;
+      need_idr=1;codec_config_pending=1;
+      if(live_peer>=0)request_keyframe();
+     }
+     session_trace("ALERT_FLASH_HIDE ev=%u",event);
     }else if(dashboard_enabled&&(event==1||(event==8&&screen==PROJECTION_WAITING))){
      alert_flash_return=0;screen=PROJECTION_MENU;dashboard_visible=DASHBOARD_NONE;menu_picture.changed=1;
      codec_config_pending=1;
