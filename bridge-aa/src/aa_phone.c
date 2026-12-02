@@ -1253,7 +1253,7 @@ static void update_night_mode(int night){
 static uint64_t sensor_gps_file_at;
 static int32_t sensor_last_speed_e3=-1;
 static void write_gps_status(int32_t lat_e7,int32_t lon_e7,int32_t alt_e2,int has_alt,int32_t speed_e3,int32_t bearing_e6,int has_bearing,uint64_t now){
- if(sensor_gps_file_at&&now-sensor_gps_file_at<1000000ULL)return;
+ if(sensor_gps_file_at&&now-sensor_gps_file_at<250000ULL)return;
  sensor_gps_file_at=now;
  const char *sock=getenv("AA_VIDEO_SOCKET");
  if(!sock||!*sock)return;

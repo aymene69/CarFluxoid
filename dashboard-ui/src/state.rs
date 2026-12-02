@@ -285,6 +285,8 @@ struct AlertMonitor {
     last_overspeed_voice_at: Option<Instant>,
     last_gps_mtime: Option<std::time::SystemTime>,
     last_gps_raw: String,
+    gps_heading_anchor: Option<(f64, f64, Instant)>,
+    gps_derived_bearing: Option<(f64, Instant)>,
 }
 
 #[derive(Debug)]
@@ -1983,8 +1985,28 @@ impl DashboardController {
                         if lat != 0.0 || lon != 0.0 {
                             let gps_spd = json_num(gps_raw, "speed_kmh").unwrap_or(0.0);
                             let eff_spd = if connected && spd > 0.5 { spd } else { gps_spd };
-                            let bearing = json_num(gps_raw, "bearing").filter(|&b| b >= 0.0);
                             let am_ref = &mut *am;
+                            // Always derive true ground-track heading from real GPS displacement (>= 8 m).
+                            // Many OEM head units (including Fiat Uconnect VP2) omit, zero, or mis-scale
+                            // Android Auto LocationData.bearing_e6, so movement-derived heading is the
+                            // single authoritative direction source for DIRTYPE=1/2 filtering.
+                            if let Some((a_lat, a_lon, _)) = am_ref.gps_heading_anchor {
+                                let moved_m = radar_haversine_m(a_lat, a_lon, lat, lon);
+                                if (8.0..=500.0).contains(&moved_m) {
+                                    let derived = radar_bearing_deg(a_lat, a_lon, lat, lon);
+                                    am_ref.gps_derived_bearing = Some((derived, now));
+                                    am_ref.gps_heading_anchor = Some((lat, lon, now));
+                                } else if moved_m > 500.0 {
+                                    am_ref.gps_heading_anchor = Some((lat, lon, now));
+                                    am_ref.gps_derived_bearing = None;
+                                }
+                            } else {
+                                am_ref.gps_heading_anchor = Some((lat, lon, now));
+                            }
+                            let bearing = am_ref
+                                .gps_derived_bearing
+                                .filter(|(_, at)| now.saturating_duration_since(*at) <= Duration::from_secs(60))
+                                .map(|(b, _)| b);
                             let had_radar = am_ref.active_radar.is_some();
                             let (ev, voice_prompt) = update_live_radar_hud(
                                 &am_ref.radars,
@@ -3111,22 +3133,26 @@ fn update_live_radar_hud(
         }
         if let Some(b) = bearing_deg {
             let to_cam = radar_bearing_deg(lat, lon, cam.lat, cam.lon);
-            if radar_angle_delta(b, to_cam).abs() > 55.0 {
+            if radar_angle_delta(b, to_cam).abs() > 45.0 {
                 continue;
             }
             if let Some(az) = cam.azimut {
                 let raw_diff = radar_angle_delta(b, f64::from(az)).abs();
                 if cam.dir_type == 1 {
-                    if raw_diff > 55.0 {
+                    if raw_diff > 45.0 {
                         continue;
                     }
                 } else if cam.dir_type == 2 {
                     let axis_diff = raw_diff.min((180.0 - raw_diff).abs());
-                    if axis_diff > 55.0 {
+                    if axis_diff > 45.0 {
                         continue;
                     }
                 }
             }
+        } else if cam.dir_type == 1 || cam.dir_type == 2 {
+            // Wait for derived GPS heading (>= 8 m movement) before evaluating directional radars
+            // so head units that omit LocationData.bearing never alert on opposite-direction cameras.
+            continue;
         }
         let approaching = prev.map_or(true, |p| d < p - 1.5);
         let cooled = last_alert
@@ -3443,5 +3469,91 @@ mod tests {
         assert!(saw_overspeed_voice, "section overspeed should trigger French voice warning");
         assert!(saw_section_end, "section should auto-finish cleanly at paired exit gantry");
         assert!(active_section.is_none());
+    }
+
+    #[test]
+    fn derived_gps_heading_blocks_opposite_direction_radar_when_head_unit_omits_bearing() {
+        // Real divided-highway pair: West->East (DIRTYPE=1, 98°) followed 350 m east by East->West (DIRTYPE=1, 280°).
+        // Head unit omits `"bearing"` completely from video.sock.gps.json (like Fiat Uconnect VP2).
+        let tmp = std::env::temp_dir().join(format!("cfx-dir-nobrg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("speedcam.txt"),
+            "X,Y,TYPE,SPEED,DIRTYPE,DIRECTION\n\
+             4.971550,45.777397,1,90,1,98\n\
+             4.976024,45.777136,1,110,1,280\n",
+        ).unwrap();
+        fs::write(
+            tmp.join("obd.json"),
+            r#"{"connected":true,"rpm":2000,"speed_kmh":88,"battery_v":14.2}"#,
+        ).unwrap();
+        let paths = Paths {
+            settings: tmp.clone(),
+            assets: tmp.clone(),
+            runtime: tmp.clone(),
+            bridge: tmp.clone(),
+        };
+        let mut ctrl = DashboardController::new(paths, true);
+
+        // Drive West -> East from 900 m west of Cam 1 to 500 m east of Cam 2 (NO "bearing" in JSON!)
+        let mut triggered_limits = Vec::new();
+        for step in 0..70 {
+            let frac = f64::from(step) / 69.0;
+            let lon = 4.9600 + frac * (4.9820 - 4.9600);
+            let lat = 45.7782 + frac * (45.7768 - 45.7782);
+            // Alternate mtime/content cleanly
+            fs::write(
+                tmp.join("video.sock.gps.json"),
+                format!(r#"{{"lat":{lat:.6},"lon":{lon:.6},"speed_kmh":88.0,"ts":{step}}}"#),
+            ).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            let (_, ev) = ctrl.poll_alert_flash();
+            if ev == Some(11) || ev == Some(12) {
+                let lim = ctrl.active_radar_alert().limit_text;
+                triggered_limits.push(lim);
+                // Dismiss immediately after capturing entry so we verify Cam 2 does NOT trigger later!
+                ctrl.dismiss_alert_flash();
+            }
+        }
+        assert_eq!(
+            triggered_limits,
+            vec!["90".to_string()],
+            "driving West->East must ONLY trigger 98° radar (90) and 100% ignore 280° opposite radar (110)"
+        );
+
+        // Now drive back East -> West along the exact same highway -> must ONLY trigger 280° radar (110)!
+        let mut ctrl_back = DashboardController::new(
+            Paths {
+                settings: tmp.clone(),
+                assets: tmp.clone(),
+                runtime: tmp.clone(),
+                bridge: tmp.clone(),
+            },
+            true,
+        );
+        let mut back_limits = Vec::new();
+        for step in 0..70 {
+            let frac = f64::from(step) / 69.0;
+            let lon = 4.9860 - frac * (4.9860 - 4.9600);
+            let lat = 45.7766 + frac * (45.7782 - 45.7766);
+            fs::write(
+                tmp.join("video.sock.gps.json"),
+                format!(r#"{{"lat":{lat:.6},"lon":{lon:.6},"speed_kmh":88.0,"ts":{step}}}"#),
+            ).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            let (_, ev) = ctrl_back.poll_alert_flash();
+            if ev == Some(11) || ev == Some(12) {
+                back_limits.push(ctrl_back.active_radar_alert().limit_text);
+                ctrl_back.dismiss_alert_flash();
+            }
+        }
+        assert_eq!(
+            back_limits,
+            vec!["110".to_string()],
+            "driving East->West must ONLY trigger 280° radar (110) and 100% ignore 98° opposite radar (90)"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
